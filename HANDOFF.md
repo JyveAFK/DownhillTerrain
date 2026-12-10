@@ -171,6 +171,22 @@ side converted.
 - Sliding was only tested with the project's default physics engine; under Jolt run
   `slide_test` again (friction combining may differ).
 
+## Close trees see-through (fixed 10 Dec)
+
+The owner saw trees close to the camera still dissolved. The cause was the distance thinning
+inherited from NoiseTerrain: `tree_thin` faded each tree while the kept share fell from
+4 × rank to rank. Close in, the share is capped at 1, so the finest trees (ranks 0.25 to 1)
+never got their full window. Only 6% of them were solid at any distance, and 88% were part
+dissolved.
+
+The fade now runs from the top of the tree's rank band (`tree_band_top`: 1 for
+[0.25, 1), 0.25 for [0.0625, 0.25), and so on) down to its rank. The same change is in
+`tree_weights()`. Checked numerically: 99.9% of the finest trees are solid out to the density
+distance, and all of them are still gone when the share reaches 0.25, where the coarser cell
+without them swaps in. `tree_pop_test`: 0 pops.
+
+**NoiseTerrain and FloatingIslands have the same bug** (same code); port this fix there.
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run
