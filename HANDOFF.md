@@ -225,6 +225,21 @@ through the trees, with occasional splits and joins, as a faster route.
 - Checked: `snow_check` (no trees on 331 sampled trail spots; trails about 8% of the ground),
   `trail_map` (winding pairs of paths that split and join).
 
+## Tree styles, impostors and view radius (SnowTime, second round)
+
+- Owner: trees "not looking the same as in the other noise terrain setups", and wanted to set
+  the tree style and amount. Brought over from NoisyTerrain: `tree_preset`, `tree_draw`,
+  the "Tree impostors" group, and `addons/downhill_terrain/impostor/` (TreeImpostor,
+  TreeImpostorBaker, ImpostorTestTrees and the normal-bake shaders; the lab files were
+  left out). `shaders/tree_impostor.gdshader` is NoisyTerrain's with the paths changed.
+- `ImpostorTestTrees.preset(index, snowy)`: conifer uses this repo's snow-laden model; the
+  others go through `snow_dress()`, which whitens faces that look up.
+- Class names are the same as NoisyTerrain's, so the two addons can't sit in one project.
+- `view_radius`: `_visit` stops splitting beyond it. Cells stay coarse, so there are no
+  holes. SnowTime's title went from 237 cells (8 s headless) to 109 (2.5 s).
+- Checked: `tools/screenshot.gd --snow --tree=N` (new `--tree` and `--impostors` options)
+  for conifer, broadleaf and tall pine.
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run

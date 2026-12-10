@@ -8,6 +8,8 @@ extends SceneTree
 ##   --pool                adds a shot of the nearest pool to the start
 ##   --tilt=N --wander=N   change the slope before starting
 ##   --snow                the snowy-mountain look (snow, rock, snow-laden trees, ice)
+##   --tree=N              built-in tree (DownhillTerrain.TreePreset: 0 conifer, 1 palm, 2 broadleaf, 3 tall pine)
+##   --impostors=N         DownhillTerrain.ImpostorLayout (0 = off, the flat cards)
 ##   --noclouds            remove the clouds
 ##   --sheared             clouds sheared along the slope instead of level
 
@@ -40,6 +42,11 @@ func _run() -> void:
 			terrain.settings.wander_degrees = float(a.trim_prefix("--wander="))
 	if args.has("--snow"):
 		terrain.settings.snowy = true
+	for a in args:
+		if a.begins_with("--tree="):
+			terrain.tree_preset = int(a.trim_prefix("--tree=")) as DownhillTerrain.TreePreset
+		if a.begins_with("--impostors="):
+			terrain.impostor_layout = int(a.trim_prefix("--impostors=")) as DownhillTerrain.ImpostorLayout
 	if args.has("--sheared"): # The old look: cloud bases tilt with the slope.
 		scene.get_node("Clouds").bolLevelClouds = false
 	if args.has("--noclouds"):

@@ -97,7 +97,7 @@ Queries (on `DownhillTerrain`, scene coordinates): `get_height(x, z)`, `get_wate
 (-INF where there is no pool), `get_trend(x, z)` (the smooth slope with no ledges or hills),
 `get_downhill_direction(x, z)`, `get_ice(x, z)` (0 to 1, frozen pools on a snowy mountain),
 `get_trees_near(x, z, radius)` (the trees standing there, for bumping into them),
-`set_view_cells(n)` (change the view distance while running: small for a quick start), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
+`set_view_cells(n)` and `set_view_radius(m)` (change the view while running: small for a quick start), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
 `DownhillTerrainSettings` has the same in world coordinates, plus `relief(x, z)` (height above
 the slope) and `pools_in(x, z, size)`.
 
@@ -175,6 +175,14 @@ These work as in NoiseTerrain:
   `cache_memory_mb`, `merge_margin`).
 - **Trees:** a fixed world grid with distance fades, models and baked cards, your own
   `tree_mesh`, and `tree_detail_boost`. There are no trees in pools.
+- **Tree styles (as NoisyTerrain):** `tree_preset` picks the built-in tree (conifer, palm,
+  broadleaf, tall pine). On a snowy mountain each gets snow on its upward faces.
+  `tree_draw` picks models then cards, models only, or cards only.
+- **Tree impostors (as NoisyTerrain):** distant trees are octahedral impostors baked from the
+  tree model at start-up (the "Tree impostors" group; `impostor_layout` OFF = the old flat
+  card). They need a display; headless runs use the card.
+- **View radius:** `view_radius` (0 = off) keeps cells beyond that many metres coarse, for a
+  quick close view such as a title screen. `set_view_radius()` changes it while running.
 - **Renderers:** the `profile` setting (AUTO, FULL, LIGHT) and the Compatibility/web
   handling are the same.
 

@@ -28,6 +28,10 @@ signal progress(done: int, total: int)
 @export_range(0, 7) var max_lod: int = 5
 ## A cell splits when the target is nearer than this many cell widths. Higher = more detail further out.
 @export_range(0.8, 4.0) var lod_distance: float = 1.7
+## Only cells within this many metres of the target are split into finer ones; beyond it
+## they stay as they are, coarse (0 = no limit). For a quick, close view, such as a title
+## screen in haze: far fewer cells to build. Change it at run time with set_view_radius().
+@export var view_radius: float = 0.0
 ## Squares along one side of every cell.
 @export_range(8, 128) var cell_resolution: int = 48
 
@@ -98,6 +102,13 @@ signal progress(done: int, total: int)
 @export var tree_max_cell_size: float = 1024.0
 ## Cells this size or smaller get tree models; larger ones get flat cards.
 @export var tree_model_cell_size: float = 256.0
+## Which built-in tree to use when tree_mesh is empty (the same trees as NoisyTerrain's). On a
+## snowy mountain each gets snow on its upward faces (the conifer has its own snow-laden model).
+@export var tree_preset: TreePreset = TreePreset.CONIFER
+## How trees are drawn. MODELS_THEN_CARDS: models up close, dissolving into cards (impostors, see
+## the Tree impostors group) further out. MODELS_ONLY: models at every distance (costly far out).
+## CARDS_ONLY: cards everywhere, even up close.
+@export var tree_draw: TreeDraw = TreeDraw.MODELS_THEN_CARDS
 ## Optional replacement for the built-in tree model: about 1 unit tall, base at the origin.
 ## Its materials are used (StandardMaterial3D colour, texture, vertex colours, roughness,
 ## UV scale, alpha scissor), and distant cards are baked from it at start-up.
@@ -115,11 +126,36 @@ signal progress(done: int, total: int)
 ## How much distant trees grow to make up for being fewer (0 = all the same size).
 @export_range(0.0, 1.0) var tree_grow_rate: float = 0.25
 
+@export_group("Tree impostors")
+## Distant trees as octahedral impostors baked from the tree model at start-up (from
+## NoisyTerrain): views x views views over the upper hemisphere, each drawn on a card cut to
+## that view's silhouette. They turn with each tree and show it from above. OFF = the single
+## side-view card. Needs a display; headless runs use the card.
+@export var impostor_layout: ImpostorLayout = ImpostorLayout.BANDS
+## Views along each side of the impostor atlas. 8 = 64 views about 18 degrees apart.
+@export_range(4, 16) var impostor_views: int = 8
+## Pixels per view (the atlas is impostor_views x this, square).
+@export_range(32, 512) var impostor_tile_size: int = 128
+## Bands for the BANDS layout.
+@export_range(1, 16) var impostor_slices: int = 8
+## Triangles for the TRIANGLES layout (1 suits cone-shaped trees).
+@export_range(1, 6) var impostor_triangles: int = 4
+## Bands with nothing in them in a view take no space (zero-area triangles, never drawn).
+@export var impostor_collapse_empty: bool = true
+## Blend the three nearest views (smooth turning; 3 texture reads). Off = nearest view only.
+@export var impostor_blend: bool = true
+## Bake a normal map with the impostor so distant trees are lit leaf by leaf, like the models,
+## instead of as one flat card. Doubles the atlas memory and adds three texture reads.
+@export var impostor_normal_map: bool = true
+
 @export_group("Materials")
 @export var terrain_material: ShaderMaterial
 @export var water_material: ShaderMaterial
 
 enum Profile { AUTO, FULL, LIGHT }
+enum ImpostorLayout { OFF, FULL_QUAD, TIGHT_QUAD, BANDS, TRIANGLES }
+enum TreePreset { CONIFER, PALM, BROADLEAF, TALL_PINE }
+enum TreeDraw { MODELS_THEN_CARDS, MODELS_ONLY, CARDS_ONLY }
 
 const _SHADERS := "res://addons/downhill_terrain/shaders/"
 
@@ -149,6 +185,7 @@ var _batch_logged := -1
 var _tree_model: Mesh
 var _tree_card: Mesh
 var _tree_card_material: ShaderMaterial
+var _tree_impostor: TreeImpostor
 var _tree_materials: Array[ShaderMaterial] = [] # Card and every model surface: all get the fade values.
 var _physics_material: PhysicsMaterial
 var _tree_top_lod := 0 # The coarsest cell level that gets trees.
@@ -179,10 +216,11 @@ func _ready() -> void:
 	print("[DownhillTerrain] stage 2/3: materials and tree meshes")
 	_make_materials()
 	_indices = _make_indices(cell_resolution)
-	var source := tree_mesh if tree_mesh != null else _make_tree_model(settings.snowy)
+	var source := tree_mesh if tree_mesh != null else ImpostorTestTrees.preset(int(tree_preset), settings.snowy)
 	_tree_model = _prepare_tree_model(source)
 	_tree_card = _make_tree_card()
 	await _bake_tree_card(source)
+	await _bake_tree_impostor(source)
 	_setup_tree_fades()
 	_physics_material = PhysicsMaterial.new()
 	_physics_material.friction = ground_friction
@@ -304,6 +342,12 @@ func get_origin() -> Vector3:
 ## running: the cells are picked again at once. Small for a quick start, then widen it.
 func set_view_cells(count: int) -> void:
 	view_cells = maxi(count, 1)
+	_last_select = Vector3(INF, INF, INF)
+
+
+## Changes view_radius while running (0 = no limit); the cells are picked again at once.
+func set_view_radius(radius: float) -> void:
+	view_radius = maxf(radius, 0.0)
 	_last_select = Vector3(INF, INF, INF)
 
 
@@ -472,7 +516,7 @@ func _visit(lod: int, x: int, z: int, wx: float, wz: float, altitude: float, spl
 	# merge moves: a coarse cell is never shown closer than size x lod_distance, which the tree
 	# fades rely on.)
 	var limit := size * lod_distance * (merge_margin if _was_split.has(key) else 1.0)
-	if lod < max_lod and distance < limit:
+	if lod < max_lod and distance < limit and (view_radius <= 0.0 or distance < view_radius):
 		split_now[key] = true
 		for j in 2:
 			for i in 2:
@@ -770,14 +814,24 @@ func _add_cell(r: Dictionary) -> void:
 		# Cards everywhere (the shader hides them up close); models as well in close cells,
 		# so the two can dissolve into each other by distance instead of swapping per cell.
 		cell.add_child(_tree_instance(r, _tree_card, _tree_card_material, false))
-		if r.size <= tree_model_cell_size:
+		if _cell_has_models(r.size):
 			cell.add_child(_tree_instance(r, _tree_model, null, true)) # Materials are on the mesh.
 	# Estimated memory: vertex (position, normal, colour), 16-bit indices, collision faces,
 	# pool water and tree instances (cards everywhere, models as well in close cells).
-	var trees_bytes: int = r.tree_count * 64 * (2 if r.size <= tree_model_cell_size else 1)
+	var trees_bytes: int = r.tree_count * 64 * (2 if _cell_has_models(r.size) else 1)
 	cell.set_meta("bytes", r.vertex_count * 20 + _indices.size() * 2 + r.faces.size() * 12 + r.water_vertices * 24 + trees_bytes)
 	add_child(cell)
 	_nodes[r.key] = cell
+
+
+## Whether a cell of this size carries tree models (it always carries cards).
+func _cell_has_models(size: float) -> bool:
+	match tree_draw:
+		TreeDraw.MODELS_ONLY:
+			return true
+		TreeDraw.CARDS_ONLY:
+			return false
+	return size <= tree_model_cell_size
 
 
 ## Which of a new cell's trees are new compared with what is on screen now: trees ranked at or
@@ -1156,6 +1210,12 @@ func _setup_tree_fades() -> void:
 	elif tree_model_cell_size < smallest: # No cell is small enough for models: cards everywhere.
 		_tree_fade.model_start = -2.0
 		_tree_fade.model_end = -1.0
+	if tree_draw == TreeDraw.MODELS_ONLY:
+		_tree_fade.model_start = far_limit * 10.0
+		_tree_fade.model_end = far_limit * 11.0
+	elif tree_draw == TreeDraw.CARDS_ONLY:
+		_tree_fade.model_start = -2.0
+		_tree_fade.model_end = -1.0
 	for m in _fade_materials():
 		m.set_shader_parameter("forest_floor_color", snow_forest_floor_color if settings.snowy else forest_floor_color)
 		m.set_shader_parameter("density_distance", _tree_fade.density)
@@ -1188,7 +1248,7 @@ func _prepare_tree_model(source: Mesh) -> ArrayMesh:
 		mesh.surface_set_material(i, material)
 		if not _tree_materials.has(material):
 			_tree_materials.append(material)
-	print("[DownhillTerrain] tree model: %d surface(s), %s" % [mesh.get_surface_count(), "built-in conifer" if tree_mesh == null else "your tree_mesh"])
+	print("[DownhillTerrain] tree model: %d surface(s), %s" % [mesh.get_surface_count(), ("built-in " + TreePreset.keys()[tree_preset].to_lower().replace("_", " ") + (" (snowy)" if settings.snowy else "")) if tree_mesh == null else "your tree_mesh"])
 	return mesh
 
 
@@ -1290,6 +1350,46 @@ func _bake_tree_card(source: Mesh) -> void:
 	_tree_card_material.set_shader_parameter("card_texture", ImageTexture.create_from_image(image))
 	_tree_card_material.set_shader_parameter("use_card_texture", true)
 	print("[DownhillTerrain] tree cards: baked %dx%d from the tree model" % [width_px, height_px])
+
+
+## Replaces the flat card with an octahedral impostor of the tree model, if impostor_layout is
+## set and there is a display to bake with. The impostor keeps the card's fades.
+func _bake_tree_impostor(source: Mesh) -> void:
+	if impostor_layout == ImpostorLayout.OFF:
+		return
+	if DisplayServer.get_name() == "headless":
+		print("[DownhillTerrain] tree impostors: no display, using the flat card")
+		return
+	print("[DownhillTerrain] tree impostors: baking %d views..." % [impostor_views * impostor_views])
+	var baker := TreeImpostorBaker.new()
+	baker.views = impostor_views
+	baker.tile_size = impostor_tile_size
+	baker.slices = impostor_slices
+	baker.triangles = impostor_triangles
+	baker.collapse_empty = impostor_collapse_empty
+	baker.blend_padding = impostor_blend
+	baker.bake_normals = impostor_normal_map
+	var imp := await baker.bake(source, self)
+	if imp == null:
+		print("[DownhillTerrain] tree impostors: bake failed, using the flat card")
+		return
+	var layout := int(impostor_layout) - 1
+	var material := ShaderMaterial.new()
+	material.shader = load(_SHADERS + "tree_impostor.gdshader")
+	imp.apply(material, layout, impostor_blend)
+	_tree_materials.erase(_tree_card_material)
+	_tree_card_material = material
+	_tree_materials.push_front(material)
+	_tree_card = imp.make_mesh(layout)
+	_tree_impostor = imp
+	print("[DownhillTerrain] tree impostors: %s, %d views about %.0f degrees apart, atlas %d px%s, %d triangles per tree, baked in %.1f s" % [
+		imp.layouts[layout].name, imp.frame_count(), imp.view_step_degrees(), imp.views * imp.tile_size,
+		" + normal map" if imp.normal_atlas != null else "", imp.triangle_count(layout), imp.bake_seconds])
+
+
+## The baked impostor, or null when distant trees use the flat card.
+func get_tree_impostor() -> TreeImpostor:
+	return _tree_impostor
 
 
 static func _make_tree_model(snowy := false) -> Mesh:
