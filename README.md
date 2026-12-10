@@ -56,12 +56,34 @@ height = slope + ledges + rises + hills, then pools are cut in, then cell overri
   irregular, and the uphill side gets a bank.
 - **Ground:** grass (dry to lush by moisture), forest where it is wet (`forest_amount`), rock
   on rock patches (`rock_patch_amount`, rough broken ground) and on anything more than
-  `rock_steepness` degrees steeper than the slope (the ledge drops and rise faces). No beaches,
-  snow or tree line: nothing depends on how high the ground is.
+  `rock_steepness` degrees steeper than the slope (the ledge drops and rise faces). No beaches
+  or tree line: nothing depends on how high the ground is. For snow, see *Snowy mountain*.
+
+## Snowy mountain (`snowy`)
+
+Tick `snowy` in the settings' Snow group for a snowy mountain instead of grass:
+
+- **Snow** everywhere the grass would be: fresh powder where it is wet (where the forest
+  grows), wind-packed and a little bluer where it is dry, soft drifts close up, and a few
+  glints in the sun.
+- **Rock** shows through on ground more than `snow_rock_steepness` (24) degrees steeper than
+  the slope, and on rock patches, with snow caught on the parts that face up.
+- **Snow-laden trees:** the built-in conifer gets three tiers, each with a white cap over
+  dark needles. The ground under the forest is shaded snow (`snow_forest_floor_color` on the
+  node). Your own `tree_mesh` is used as it is.
+- **Ice instead of pools:** with `freeze_pools` (on), each pool's bowl is filled to the water
+  level, so the ice is flat ground you can walk, slide or ride across, drawn glassy
+  blue-grey with frost streaks. There is no water mesh. Trees still keep off it.
+  `get_ice(x, z)` says how icy the ground is (0 to 1). Turn `freeze_pools` off for open
+  water in the snow.
+
+The snow look is `shaders/terrain_snow.gdshader` (picked when no `terrain_material` is set);
+the grass look is unchanged. Try it with `tools/screenshot.gd -- --snow`.
 
 Queries (on `DownhillTerrain`, scene coordinates): `get_height(x, z)`, `get_water_level(x, z)`
 (-INF where there is no pool), `get_trend(x, z)` (the smooth slope with no ledges or hills),
-`get_downhill_direction(x, z)`, `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
+`get_downhill_direction(x, z)`, `get_ice(x, z)` (0 to 1, frozen pools on a snowy mountain),
+`get_trees_near(x, z, radius)` (the trees standing there, for bumping into them), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
 `DownhillTerrainSettings` has the same in world coordinates, plus `relief(x, z)` (height above
 the slope) and `pools_in(x, z, size)`.
 
@@ -160,9 +182,10 @@ To try Compatibility on desktop: `godot --rendering-method gl_compatibility --pa
 - `tools/cloud_depth_test.gd`: the clouds hide behind a near box (`-- --nomsaa` to compare).
 - `tools/cloud_step_test.gd`: how level the cloud bases are (level against sheared clouds),
   and how much cloud the step bands would remove.
+- `tools/snow_check.gd`: the snowy option headless: frozen pools are flat ice, and the tree query finds trees.
 - `tools/tree_subset_test.gd` and `tools/tree_pop_test.gd`: tree consistency and popping.
 - `tools/screenshot.gd`: renders views (`--view=name:x:above:z:pitch:yaw`, `--pool`,
-  `--tilt=N`, `--wander=N`, `--noclouds`, `--sheared`).
+  `--tilt=N`, `--wander=N`, `--snow`, `--noclouds`, `--sheared`).
 
 ## Not done yet
 

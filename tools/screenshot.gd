@@ -7,6 +7,7 @@ extends SceneTree
 ##   --view=name:x:above:z:pitch:yaw   your own views (world x, z; height above the land), repeatable
 ##   --pool                adds a shot of the nearest pool to the start
 ##   --tilt=N --wander=N   change the slope before starting
+##   --snow                the snowy-mountain look (snow, rock, snow-laden trees, ice)
 ##   --noclouds            remove the clouds
 ##   --sheared             clouds sheared along the slope instead of level
 
@@ -37,6 +38,8 @@ func _run() -> void:
 			terrain.settings.tilt_degrees = float(a.trim_prefix("--tilt="))
 		if a.begins_with("--wander="):
 			terrain.settings.wander_degrees = float(a.trim_prefix("--wander="))
+	if args.has("--snow"):
+		terrain.settings.snowy = true
 	if args.has("--sheared"): # The old look: cloud bases tilt with the slope.
 		scene.get_node("Clouds").bolLevelClouds = false
 	if args.has("--noclouds"):
