@@ -35,11 +35,20 @@ float tree_keep(float m) {
 	return exp2(-2.0 * (k + smoothstep(0.35, 1.0, u - k)));
 }
 
-// 1 = fully shown, 0 = gone. Each tree fades while the kept share drops from 4x its rank
-// to its rank, which spreads each fade over most of one ramp.
+// The top of the rank band a tree belongs to. Ranks come in bands a quarter as wide per
+// level: [0.25, 1) for trees only the finest cells hold, [0.0625, 0.25) for the next, and so on.
+float tree_band_top(float rank) {
+	float top = exp2(2.0 * (floor(log2(max(rank, 1e-6)) * 0.5) + 1.0));
+	return top <= rank * 1.001 ? top * 4.0 : top; // A rank right on a band edge (rounding).
+}
+
+// 1 = fully shown, 0 = gone. Each tree fades while the kept share drops from the top of its
+// rank band to its rank: fully shown while every tree of its band is kept (so all trees are
+// solid close in, where the share is 1), gone by the time the share reaches its rank, so the
+// trees a coarser cell lacks have gone before it swaps in.
 float tree_thin(float m, float rank) {
 	float near_far = 1.0 - smoothstep(far_fade_start, far_fade_end, m);
-	return (1.0 - smoothstep(0.25, 1.0, rank / tree_keep(m))) * near_far;
+	return smoothstep(rank, tree_band_top(rank), tree_keep(m)) * near_far;
 }
 
 // Share of the forest still drawn as trees at this distance (1 close in, falling with
