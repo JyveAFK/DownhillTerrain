@@ -9,8 +9,9 @@ Clouds are volumetric and follow the slope down.
 Forked from NoiseTerrain (no shared files: both can sit in one project). The clouds are a
 modified copy of WebSDFCloud (MIT, see `addons/downhill_terrain/clouds/LICENSE`).
 
-Open the project and run `demo/demo.tscn`. Built and tested in Godot 4.5.1, Forward+ and
-Compatibility. Everything is GDScript and shaders.
+Open the project and run `demo/demo.tscn`. Built in Godot 4.5.1 and tested there with software
+rendering, mostly in Forward+; Compatibility was checked with a couple of views (terrain,
+pools, trees, haze, clouds). Everything is GDScript and shaders.
 
 **Demo keys:** right mouse (or Tab) to look, WASD to fly, Q/E down/up, Shift for speed, mouse
 wheel to change speed. **F** = autopilot down the fall line (follows the downhill direction at
@@ -82,7 +83,8 @@ shift on to the clouds.
 Cells of `collision_cell_size` (256 m) or smaller get trimesh collision, with a physics
 material of `ground_friction` (default 0.05) and `ground_bounce`. Godot Physics uses the lower
 of the two bodies' frictions, so things slide down the slope by default. Checked: blocks and
-balls dropped on the 10 degree slope moved 29 to 88 m downhill in 12 s, none fell through.
+balls dropped on the 10 degree slope moved 11 to 88 m downhill in 12 s (and sideways
+where hills tilt them); none fell through.
 Raise `ground_friction` above tan(tilt) (0.18 at 10 degrees) if things should stay put.
 Kept (hidden) cells have their collision switched off.
 
@@ -110,8 +112,9 @@ into haze instead of showing where the cells end. It also copies the sky's horiz
 into the fog, and the fog colour into the sky below the horizon.
 
 **MSAA:** in testing (Godot 4.5.1, Forward+), with MSAA on the clouds could not see the scene
-depth and drew over near meshes. The project uses FXAA instead, and the renderer warns if MSAA
-is on. `tools/cloud_depth_test.gd` checks it on your machine (a box in front of the clouds).
+depth and drew over near meshes. The demo camera uses FXAA on Forward+ and MSAA on
+Compatibility (which has no FXAA, and where MSAA works with the clouds). The renderer warns
+if MSAA is on under Forward+. `tools/cloud_depth_test.gd` checks it on your machine (a box in front of the clouds).
 
 ## Cells, cache, trees, renderers
 

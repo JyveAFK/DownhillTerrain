@@ -24,8 +24,14 @@ the design and the reasons for it; the exact values are in the code, which is th
 - A new project, forked from NoiseTerrain ("DownhillTerrain"), pushed to
   github.com/JyveAFK/DownhillTerrain.
 - Long-running work must show progress (stage, counts or %, console lines).
-- Code style: the forked NoiseTerrain code keeps its snake_case style. The cloud copy keeps the
-  owner's type-prefixed camelCase (fltX, vc3Y, ...). New code follows whichever file it is in.
+- Owner's code style for new code: clear camelCase with type prefixes (str, int, flt, bol,
+  vc3, vc2, dic, col, trn, nod, res, obj; arrays end in Array), but don't rename third-party or
+  addon code such as NoiseTerrain.
+
+Notes of my own (not the owner's decisions): the forked NoiseTerrain code keeps its snake_case
+style, as the owner asked for NoiseTerrain code. The cloud copy keeps the owner's prefixed
+camelCase. New code follows whichever file it is in. Ask the owner if they want the terrain
+side converted.
 
 ## Files
 
@@ -116,10 +122,19 @@ the design and the reasons for it; the exact values are in the code, which is th
 - **Found and fixed:**
   - The pool discs were wound the wrong way round, so they were culled from above.
   - Forward+ with MSAA gave the cloud composite an empty depth texture, so clouds drew over
-    near meshes. `cloud_depth_test` passes with MSAA off and fails with it on. The project now
-    uses FXAA, and the renderer warns.
+    near meshes. `cloud_depth_test` passes with MSAA off and fails with it on. The demo camera
+    sets FXAA on Forward+ and 2x MSAA on Compatibility (no FXAA there; setting it in the project
+    logged an error), and the renderer warns about MSAA under Forward+.
   - Compatibility was fine in either case.
 - WebSDFCloud's own demo runs on 4.5.1 Compatibility (it was built on 4.8).
+- Wander with the clouds: a 30 degree wander run passed 3 waves to the cloud shader
+  (PackedVector4Array) with no shader or uniform errors, and rendered normally. That is as far
+  as it was checked: the waves only move the cloud layers by a few hundred metres, too little
+  to confirm by eye that they match the ground exactly.
+- Compatibility: two quick-detail views (terrain, pools, trees, haze, clouds, clouds hidden
+  behind a rise), no errors.
+- Sliding was only tested with the project's default physics engine; under Jolt run
+  `slide_test` again (friction combining may differ).
 
 ## Known, not done
 

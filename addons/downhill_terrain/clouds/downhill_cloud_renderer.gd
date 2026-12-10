@@ -469,7 +469,7 @@ func _set_volume_uniforms(resMaterial: ShaderMaterial) -> void:
 	resMaterial.set_shader_parameter("fltCloudTop", resCloudData.fltCloudTop - fltBase)
 	# The slope: its gradient, and the wander waves with the origin folded into their phases.
 	resMaterial.set_shader_parameter("vc2TiltGradient", _vc2TiltDirection * _fltTiltSlope)
-	var vc4WaveArray: Array[Vector4] = []
+	var vc4WaveArray := PackedVector4Array() # The documented type for a vec4 uniform array.
 	var fltWaveMax := 0.0
 	for intWave in 3:
 		if intWave < _vc4TiltWaveArray.size():

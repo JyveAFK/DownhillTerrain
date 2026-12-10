@@ -46,9 +46,15 @@ func _set_looking(on: bool) -> void:
 func _ready() -> void:
 	# The Compatibility renderer has a less precise depth buffer: pull the near plane out
 	# and the far plane in, or distant land and water flicker. Forward+ keeps the full range.
+	# Anti-aliasing: under Forward+ MSAA stopped the clouds seeing the scene depth in testing,
+	# so FXAA is used there; Compatibility has no FXAA but its MSAA works with the clouds.
 	if DownhillTerrain.is_compatibility_renderer():
 		near = maxf(near, 3.0)
 		far = minf(far, 40000.0)
+		get_viewport().msaa_3d = Viewport.MSAA_2X
+	else:
+		get_viewport().msaa_3d = Viewport.MSAA_DISABLED
+		get_viewport().screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
 
 
 func _process(delta: float) -> void:
