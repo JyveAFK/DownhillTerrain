@@ -172,6 +172,23 @@ side converted.
 - Sliding was only tested with the project's default physics engine; under Jolt run
   `slide_test` again (friction combining may differ).
 
+## Close trees see-through (fixed 10 Dec)
+
+The owner saw trees close to the camera still dissolved. The cause was the distance thinning
+inherited from NoiseTerrain: `tree_thin` faded each tree while the kept share fell from
+4 × rank to rank. Close in, the share is capped at 1, so the finest trees (ranks 0.25 to 1)
+never got their full window. Only 6% of them were solid at any distance, and 88% were part
+dissolved.
+
+Fixed with the same change NoisyTerrain and FloatingIslands already have (from their own
+chats): finest-level ranks are squeezed into 0.25 to 0.325 for the fade, with the fade's lower
+edge at the squeezed rank. They are solid while all trees are kept, they still fade gently, and
+all are gone by 0.25 as before. The shader `tree_thin` and the CPU `tree_weights` match.
+
+A first attempt (fading each tree from the top of its rank band down to its rank) made trees
+ranked near 1 vanish within a frame or two: NoisyTerrain's pop test went from 0 to 717 pops.
+It was replaced by the fix above.
+
 ## Snowy mountain option (10 Dec 2026, for SnowTime)
 
 Owner's request: the snowy-mountain look goes in this repo as an option (snow, rock,
