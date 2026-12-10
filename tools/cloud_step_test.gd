@@ -34,5 +34,19 @@ func _init() -> void:
 			count += 1
 		print("%s clouds: %d points inside clouds; drop changes by %.2f m per 20 m on average (slope alone: %.2f m); %d%% of points level to 0.5 m" % [
 			"level" if level else "sheared", count, total / maxf(count, 1), settings.get_slope() * 20.0, flat * 100 / maxi(count, 1)])
+	# How much cloud the step bands take away: over random points in the cloud layers, the
+	# share of cloud (base density before the band fade) that sits in a band.
+	clouds.bolLevelClouds = true
+	var kept := 0.0
+	var all := 0.0
+	for i in 60000:
+		var p := Vector3(rng.randf_range(0.0, data.fltTileSize), 0.0, rng.randf_range(0.0, data.fltTileSize))
+		var cloud_space := Vector3(p.x, rng.randf_range(data.fltCloudBottom, data.fltCloudTop), p.z)
+		var raw := data.get_density(cloud_space)
+		if raw <= 0.05:
+			continue
+		all += raw
+		kept += raw * data.get_centre_steadiness(Vector2(p.x, p.z))
+	print("cloud kept outside the step bands: %.0f%% (the rest is faded out where one cloud's level meets the next)" % [100.0 * kept / maxf(all, 1e-6)])
 	clouds.free()
 	quit()

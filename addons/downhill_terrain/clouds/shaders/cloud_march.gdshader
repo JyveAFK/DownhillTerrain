@@ -126,11 +126,13 @@ float sun_optical_depth(vec3 vc3P) {
 			break;
 		}
 		fltT += fltStep;
-		vec3 vc3Q = to_cloud_space(vc3P + vc3SunDir * (fltT - fltStep * 0.5));
+		vec2 vc2Steady;
+		vec3 vc3Q = to_cloud_space_info(vc3P + vc3SunDir * (fltT - fltStep * 0.5), vc2Steady);
 		if (vc3Q.y > fltCloudTop) {
 			break;
 		}
 		vec2 vc2S = sample_shape(vc3Q);
+		vc2S.y *= vc2Steady.x; // No cloud in the step bands between clouds.
 		if (vc2S.x > fltStep * 2.0) {
 			// The SDF says the rest of this direction is clear for a while.
 			fltStep *= 2.0;
@@ -215,14 +217,20 @@ void fragment() {
 			}
 			intStepsTaken = intI + 1;
 			vec3 vc3Scene = vc3Ro + vc3Rd * fltT;
-			vec3 vc3P = to_cloud_space(vc3Scene);
+			vec2 vc2Steady;
+			vec3 vc3P = to_cloud_space_info(vc3Scene, vc2Steady);
 			vec2 vc2S = sample_shape(vc3P);
+			vc2S.y *= vc2Steady.x; // No cloud in the step bands between clouds.
 			float fltStep = fltStepBase * (1.0 + fltT * fltStepGrowth);
 			if (bolUseSdf && vc2S.x > fltSdfMargin) {
-				// Sphere trace through clear air.
-				// Stepped clouds shift by different amounts side by side, which can bend the
-				// distance field a little: skip a little less far to stay safe.
-				fltT += max((vc2S.x - fltSdfMargin) * mix(1.0, 0.75, fltCloudSteps), fltStep);
+				// Sphere trace through clear air. With stepped clouds the distance field is
+				// only right within one cloud's level: never skip sideways past the nearest
+				// step band, or the ray can jump into a cloud sitting at another level.
+				float fltSkip = vc2S.x - fltSdfMargin;
+				if (fltCloudSteps > 0.0) {
+					fltSkip = min(fltSkip, vc2Steady.y / max(length(vc3Rd.xz), 0.05));
+				}
+				fltT += max(fltSkip, fltStep);
 				continue;
 			}
 			float fltDens = cloud_density(vc3P, vc2S.y, fltT, !bolDepthHalf);

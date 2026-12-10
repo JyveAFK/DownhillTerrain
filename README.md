@@ -101,9 +101,15 @@ temporal blending, depth-aware composite), with these changes:
   middle of the cloud there. `bolLevelClouds` on the renderer (on by default); off = the
   whole volume is sheared along the slope, so cloud bases tilt with the ground.
   `set_slope()` takes the slope; `DownhillTerrainAtmosphere` calls it from the settings.
-  Where two clouds overlap they cannot both be level: the step between them is a narrow
-  band inside the overlap. The thin cloud deck is off by default for the same reason (it
-  belongs to no one cloud and would be torn at the steps).
+  The bake keeps every cloud clear of its neighbours (`fltCloudGap`, 250 m of clear air), so
+  the step from one level to the next always falls in the gaps. The bake also marks those
+  step bands: the shader keeps cloud out of them and never skips across one, which is what
+  keeps steep slopes (up to 35 degrees) free of streaks. Clouds that find no clear spot are
+  left out, so the sky is scattered rather than full. The thin cloud deck is off by default:
+  it belongs to no one cloud and would be torn at the steps.
+  On steep slopes, a wide cloud's uphill edge comes close to the ground: at 35 degrees, 2 km
+  uphill of a cloud's middle the slope is 1.4 km higher. Raise `fltLayerBaseArray` for steep
+  worlds if clouds dip into the hills.
 - **Floating origin:** the slope at the origin is folded into the slab heights and wave
   phases in double precision on the CPU, so the shader's numbers stay small.
 - **Scattered layers:** `DownhillCloudData.fltLayerBaseArray` (900, 2500, 4300 m above the
@@ -152,7 +158,8 @@ To try Compatibility on desktop: `godot --rendering-method gl_compatibility --pa
 - `tools/slide_test.gd`: drops blocks and balls and reports how far they slide
   (`-- --friction=0.2`).
 - `tools/cloud_depth_test.gd`: the clouds hide behind a near box (`-- --nomsaa` to compare).
-- `tools/cloud_step_test.gd`: how level the cloud bases are, level against sheared clouds.
+- `tools/cloud_step_test.gd`: how level the cloud bases are (level against sheared clouds),
+  and how much cloud the step bands would remove.
 - `tools/tree_subset_test.gd` and `tools/tree_pop_test.gd`: tree consistency and popping.
 - `tools/screenshot.gd`: renders views (`--view=name:x:above:z:pitch:yaw`, `--pool`,
   `--tilt=N`, `--wander=N`, `--noclouds`, `--sheared`).

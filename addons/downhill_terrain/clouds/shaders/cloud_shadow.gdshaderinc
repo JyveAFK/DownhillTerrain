@@ -21,10 +21,11 @@ uniform int intShadowSteps = 6;
 const float fltShadowMaxRay = 9000.0;
 
 float shadow_base_density(vec3 vc3Scene) {
-	vec3 vc3P = to_cloud_space(vc3Scene);
+	vec2 vc2Steady;
+	vec3 vc3P = to_cloud_space_info(vc3Scene, vc2Steady);
 	float fltV = clamp((vc3P.y - fltCloudBottom) / (fltCloudTop - fltCloudBottom), 0.5 / fltShapeSizeY, 1.0 - 0.5 / fltShapeSizeY);
 	vec3 vc3Uvw = vec3((vc3P.x + vc2ShapeOffset.x) / fltTileSize, fltV, (vc3P.z + vc2ShapeOffset.y) / fltTileSize);
-	return texture(texShape, vc3Uvw).g;
+	return texture(texShape, vc3Uvw).g * vc2Steady.x; // No cloud in the step bands.
 }
 
 // 0 = full sun, 1 = fully shadowed by cloud (before fltShadowStrength).

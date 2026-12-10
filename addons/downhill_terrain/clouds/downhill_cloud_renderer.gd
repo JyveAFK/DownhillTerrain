@@ -621,6 +621,14 @@ func get_cloud_distance(vc3WorldPos: Vector3) -> float:
 	return resCloudData.get_signed_distance(to_cloud_space(vc3WorldPos)) if resCloudData else 1.0e9
 
 
-## Base cloud density 0..1 at a scene position.
+## Base cloud density 0..1 at a scene position (0 in the step bands between level clouds,
+## as drawn).
 func get_cloud_density(vc3WorldPos: Vector3) -> float:
-	return resCloudData.get_density(to_cloud_space(vc3WorldPos)) if resCloudData else 0.0
+	if resCloudData == null:
+		return 0.0
+	var vc3Cloud := to_cloud_space(vc3WorldPos)
+	var fltDensity := resCloudData.get_density(vc3Cloud)
+	if bolLevelClouds and resCloudData.has_centre_map() and _fltTiltSlope > 0.0:
+		var vc2Tile := Vector2(fposmod(vc3Cloud.x, resCloudData.fltTileSize), fposmod(vc3Cloud.z, resCloudData.fltTileSize))
+		fltDensity *= resCloudData.get_centre_steadiness(vc2Tile)
+	return fltDensity

@@ -77,54 +77,71 @@ func _scatter_and_splat(resData: DownhillCloudData, fltFieldArray: PackedFloat32
 	var intClusterCount := roundi(lerpf(25.0, 150.0, resData.fltCoverage))
 	var intSmallCount := roundi(lerpf(60.0, 320.0, resData.fltCoverage))
 	var intTowerCount := 0
+	var intSkipped := 0
 	var vc3CloudArray: Array[Vector3] = []
 	for intCluster in intClusterCount + intSmallCount:
-		var intFirstSphere := vc4SphereArray.size()
 		var bolSmall := intCluster >= intClusterCount
-		var vc2Pos := _pick_position(resData, resRng, imgCoverage)
+		# Build the cloud around (0, 0) first, so its reach is known before it is placed.
+		var vc4LocalArray: Array[Vector4] = []
 		var fltBaseY := _pick_layer(resData, resRng) + resRng.randf() * resData.fltCumulusBaseVariation
 		if bolSmall:
 			var fltSmallRadius := resRng.randf_range(220.0, 520.0)
 			for intLump in resRng.randi_range(1, 3):
 				var vc2Offset := Vector2(resRng.randf_range(-1.0, 1.0), resRng.randf_range(-1.0, 1.0)) * fltSmallRadius * 0.7
 				var fltR := fltSmallRadius * resRng.randf_range(0.6, 1.0)
-				vc4SphereArray.append(Vector4(vc2Pos.x + vc2Offset.x, fltBaseY + fltR * 0.45, vc2Pos.y + vc2Offset.y, fltR))
-				fltBaseArray.append(fltBaseY)
-			vc3CloudArray.append(_cloud_reach(vc2Pos, vc4SphereArray, intFirstSphere))
+				vc4LocalArray.append(Vector4(vc2Offset.x, fltBaseY + fltR * 0.45, vc2Offset.y, fltR))
+		else:
+			var fltRadius := resRng.randf_range(500.0, 1400.0)
+			# Main body, then lumps around and on top (cauliflower).
+			vc4LocalArray.append(Vector4(0.0, fltBaseY + fltRadius * 0.5, 0.0, fltRadius))
+			for intLump in resRng.randi_range(6, 12):
+				var fltAngle := resRng.randf() * TAU
+				var fltDist := fltRadius * resRng.randf_range(0.3, 0.95)
+				var fltR := fltRadius * resRng.randf_range(0.35, 0.7)
+				# Lumps near the middle sit higher: a domed, cauliflower top.
+				var fltLift := (1.0 - fltDist / fltRadius) * fltRadius * resRng.randf_range(0.4, 0.9)
+				var fltY := fltBaseY + fltR * 0.55 + fltLift
+				vc4LocalArray.append(Vector4(cos(fltAngle) * fltDist, fltY, sin(fltAngle) * fltDist, fltR))
+			# Some clusters grow into towers: a wide column built from lumpy levels.
+			if resRng.randf() < resData.fltTowerChance:
+				intTowerCount += 1
+				var vc3Top := Vector3(0.0, fltBaseY + fltRadius * 0.7, 0.0)
+				var fltR := fltRadius * 0.9
+				for intLevel in resRng.randi_range(4, 9):
+					vc3Top += Vector3(resRng.randf_range(-0.2, 0.2) * fltR, fltR * resRng.randf_range(0.55, 0.8), resRng.randf_range(-0.2, 0.2) * fltR)
+					if vc3Top.y + fltR > resData.fltCloudTop - 200.0:
+						break
+					vc4LocalArray.append(Vector4(vc3Top.x, vc3Top.y, vc3Top.z, fltR))
+					for intSide in resRng.randi_range(2, 4):
+						var fltAngle := resRng.randf() * TAU
+						var fltSideR := fltR * resRng.randf_range(0.5, 0.75)
+						var fltSideDist := fltR * resRng.randf_range(0.45, 0.75)
+						vc4LocalArray.append(Vector4(vc3Top.x + cos(fltAngle) * fltSideDist, vc3Top.y + resRng.randf_range(-0.3, 0.3) * fltR, vc3Top.z + sin(fltAngle) * fltSideDist, fltSideR))
+					fltR *= resRng.randf_range(0.86, 0.97)
+		var fltReach := _cloud_reach(Vector2.ZERO, vc4LocalArray, 0).z
+		# Place it where it is clear of every cloud already placed (with a gap), so each cloud
+		# stands alone: on a slope each one gets its own level, and the step between levels
+		# then falls in clear air. Skipped if no clear spot is found.
+		var vc2Pos := Vector2.ZERO
+		var bolPlaced := false
+		for intTry in 60:
+			vc2Pos = _pick_position(resData, resRng, imgCoverage)
+			if _is_clear(resData, vc3CloudArray, vc2Pos, fltReach):
+				bolPlaced = true
+				break
+		if not bolPlaced:
+			intSkipped += 1
 			continue
-		var fltRadius := resRng.randf_range(500.0, 1400.0)
-		# Main body, then lumps around and on top (cauliflower).
-		vc4SphereArray.append(Vector4(vc2Pos.x, fltBaseY + fltRadius * 0.5, vc2Pos.y, fltRadius))
-		fltBaseArray.append(fltBaseY)
-		for intLump in resRng.randi_range(6, 12):
-			var fltAngle := resRng.randf() * TAU
-			var fltDist := fltRadius * resRng.randf_range(0.3, 0.95)
-			var fltR := fltRadius * resRng.randf_range(0.35, 0.7)
-			# Lumps near the middle sit higher: a domed, cauliflower top.
-			var fltLift := (1.0 - fltDist / fltRadius) * fltRadius * resRng.randf_range(0.4, 0.9)
-			var fltY := fltBaseY + fltR * 0.55 + fltLift
-			vc4SphereArray.append(Vector4(vc2Pos.x + cos(fltAngle) * fltDist, fltY, vc2Pos.y + sin(fltAngle) * fltDist, fltR))
+		for vc4Local in vc4LocalArray:
+			vc4SphereArray.append(Vector4(vc4Local.x + vc2Pos.x, vc4Local.y, vc4Local.z + vc2Pos.y, vc4Local.w))
 			fltBaseArray.append(fltBaseY)
-		# Some clusters grow into towers: a wide column built from lumpy levels.
-		if resRng.randf() < resData.fltTowerChance:
-			intTowerCount += 1
-			var vc3Top := Vector3(vc2Pos.x, fltBaseY + fltRadius * 0.7, vc2Pos.y)
-			var fltR := fltRadius * 0.9
-			for intLevel in resRng.randi_range(4, 9):
-				vc3Top += Vector3(resRng.randf_range(-0.2, 0.2) * fltR, fltR * resRng.randf_range(0.55, 0.8), resRng.randf_range(-0.2, 0.2) * fltR)
-				if vc3Top.y + fltR > resData.fltCloudTop - 200.0:
-					break
-				vc4SphereArray.append(Vector4(vc3Top.x, vc3Top.y, vc3Top.z, fltR))
-				fltBaseArray.append(fltBaseY)
-				for intSide in resRng.randi_range(2, 4):
-					var fltAngle := resRng.randf() * TAU
-					var fltSideR := fltR * resRng.randf_range(0.5, 0.75)
-					var fltSideDist := fltR * resRng.randf_range(0.45, 0.75)
-					vc4SphereArray.append(Vector4(vc3Top.x + cos(fltAngle) * fltSideDist, vc3Top.y + resRng.randf_range(-0.3, 0.3) * fltR, vc3Top.z + sin(fltAngle) * fltSideDist, fltSideR))
-					fltBaseArray.append(fltBaseY)
-				fltR *= resRng.randf_range(0.86, 0.97)
-		vc3CloudArray.append(_cloud_reach(vc2Pos, vc4SphereArray, intFirstSphere))
-	print("[DownhillClouds]   %d clusters (%d towers), %d small cumulus, %d spheres" % [intClusterCount, intTowerCount, intSmallCount, vc4SphereArray.size()])
+		vc3CloudArray.append(Vector3(vc2Pos.x, vc2Pos.y, fltReach))
+		if intCluster % 32 == 0:
+			_set_progress("Scattering cloud points", float(intCluster) / float(intClusterCount + intSmallCount))
+			await _maybe_yield()
+	if intSkipped > 0:
+		print("[DownhillClouds]   %d clouds left out: no clear spot for them (each cloud keeps clear of the others)" % intSkipped)
+	print("[DownhillClouds]   %d clouds placed (%d towers), %d spheres" % [vc3CloudArray.size(), intTowerCount, vc4SphereArray.size()])
 
 	_set_progress("Building base density", 0.0, true)
 	for intSphere in vc4SphereArray.size():
@@ -133,6 +150,19 @@ func _scatter_and_splat(resData: DownhillCloudData, fltFieldArray: PackedFloat32
 			_set_progress("Building base density", float(intSphere) / vc4SphereArray.size())
 			await _maybe_yield()
 	return vc3CloudArray
+
+
+## True if a cloud of this reach at vc2Pos keeps clear of every placed cloud (wrapping round
+## the tile), with fltCloudGap metres of clear air between their outer edges.
+func _is_clear(resData: DownhillCloudData, vc3CloudArray: Array[Vector3], vc2Pos: Vector2, fltReach: float) -> bool:
+	var fltTile := resData.fltTileSize
+	for vc3Cloud in vc3CloudArray:
+		var vc2D := Vector2(vc3Cloud.x - vc2Pos.x, vc3Cloud.y - vc2Pos.y)
+		vc2D.x -= roundf(vc2D.x / fltTile) * fltTile
+		vc2D.y -= roundf(vc2D.y / fltTile) * fltTile
+		if vc2D.length() < vc3Cloud.z + fltReach + resData.fltCloudGap:
+			return false
+	return true
 
 
 ## Vector3(middle x, middle z, reach): how far the cloud's spheres spread sideways.
@@ -167,6 +197,8 @@ func _build_centre_map(resData: DownhillCloudData, vc3CloudArray: Array[Vector3]
 		dicBucketArray[vc2iKey].append(intCloud)
 	var fltOffsetArray := PackedFloat32Array()
 	fltOffsetArray.resize(intSize * intSize * 2)
+	var bolOwnedArray: Array[bool] = []
+	bolOwnedArray.resize(intSize * intSize)
 	var fltLongest := 0.0
 	for intZ in intSize:
 		for intX in intSize:
@@ -198,12 +230,14 @@ func _build_centre_map(resData: DownhillCloudData, vc3CloudArray: Array[Vector3]
 			var intI := (intZ * intSize + intX) * 2
 			fltOffsetArray[intI] = vc2Offset.x
 			fltOffsetArray[intI + 1] = vc2Offset.y
+			bolOwnedArray[intZ * intSize + intX] = fltWeightSum > 1.0e-20
 			fltLongest = maxf(fltLongest, vc2Offset.length())
 		if intZ % 8 == 0:
 			_set_progress("Building cloud centre map", float(intZ) / float(intSize))
 			await _maybe_yield()
 	resData.fltCentreOffsetArray = fltOffsetArray
 	resData.fltCentreReachMax = fltLongest
+	await _build_steadiness(resData, fltOffsetArray, bolOwnedArray)
 	resData.resCentreTexture = null
 	print("[DownhillClouds]   cloud centre map %dx%d, %d clouds, longest offset %.0f m" % [intSize, intSize, vc3CloudArray.size(), fltLongest])
 
@@ -264,6 +298,81 @@ func _splat_sphere(resData: DownhillCloudData, fltFieldArray: PackedFloat32Array
 				var intIndex := intRow + posmod(intX, resData.intSizeX)
 				if fltValue > fltFieldArray[intIndex]:
 					fltFieldArray[intIndex] = fltValue
+
+
+## Marks the bands where one cloud's level hands over to the next. There the drop changes
+## fast from texel to texel (by up to tan(tilt) x the distance between cloud middles), which
+## on steep slopes stretches any cloud in the band into streaks. Per texel:
+##  - steadiness: 1 where the neighbours all point at the same cloud middle, 0 in a band
+##    (the shader fades cloud out there, so clouds part cleanly instead of smearing);
+##  - distance in metres to the nearest band (the shader never skips further than this
+##    sideways, so it cannot jump into a cloud at a different level).
+func _build_steadiness(resData: DownhillCloudData, fltOffsetArray: PackedFloat32Array, bolOwnedArray: Array[bool]) -> void:
+	_set_progress("Finding the steps between clouds", 0.0, true)
+	var intSize := resData.intCentreSize
+	var fltTexel := resData.fltTileSize / float(intSize)
+	var fltSteadyArray := PackedFloat32Array()
+	fltSteadyArray.resize(intSize * intSize * 2)
+	var fltDistArray := PackedFloat32Array()
+	fltDistArray.resize(intSize * intSize)
+	var intBandCount := 0
+	for intZ in intSize:
+		for intX in intSize:
+			var intT := intZ * intSize + intX
+			var fltJump := 0.0
+			for intDz in range(-1, 2):
+				for intDx in range(-1, 2):
+					if intDx == 0 and intDz == 0:
+						continue
+					var intN := posmod(intZ + intDz, intSize) * intSize + posmod(intX + intDx, intSize)
+					var bolA := bolOwnedArray[intT]
+					var bolB := bolOwnedArray[intN]
+					if not bolA and not bolB:
+						continue # Open air on both sides: plain slope, no step.
+					# Where each texel's cloud middle is (relative to this texel).
+					var vc2A := Vector2(fltOffsetArray[intT * 2], fltOffsetArray[intT * 2 + 1]) if bolA else Vector2.ZERO
+					var vc2B := Vector2(float(intDx), float(intDz)) * fltTexel
+					if bolB:
+						vc2B += Vector2(fltOffsetArray[intN * 2], fltOffsetArray[intN * 2 + 1])
+					fltJump = maxf(fltJump, vc2A.distance_to(vc2B))
+			var fltSteady := 1.0 - smoothstep(25.0, 120.0, fltJump)
+			fltSteadyArray[intT * 2] = fltSteady
+			if fltSteady < 0.5:
+				intBandCount += 1
+				fltDistArray[intT] = 0.0
+			else:
+				fltDistArray[intT] = 1.0e9
+		if intZ % 16 == 0:
+			_set_progress("Finding the steps between clouds", float(intZ) / float(intSize) * 0.5)
+			await _maybe_yield()
+	# Distance to the nearest band: chamfer passes, repeated so distances carry round the wrap.
+	var fltDiag := fltTexel * sqrt(2.0)
+	for intRound in 2:
+		for intZ in intSize:
+			for intX in intSize:
+				var intT := intZ * intSize + intX
+				var fltBest := fltDistArray[intT]
+				fltBest = minf(fltBest, fltDistArray[intZ * intSize + posmod(intX - 1, intSize)] + fltTexel)
+				fltBest = minf(fltBest, fltDistArray[posmod(intZ - 1, intSize) * intSize + intX] + fltTexel)
+				fltBest = minf(fltBest, fltDistArray[posmod(intZ - 1, intSize) * intSize + posmod(intX - 1, intSize)] + fltDiag)
+				fltBest = minf(fltBest, fltDistArray[posmod(intZ - 1, intSize) * intSize + posmod(intX + 1, intSize)] + fltDiag)
+				fltDistArray[intT] = fltBest
+		for intZ in range(intSize - 1, -1, -1):
+			for intX in range(intSize - 1, -1, -1):
+				var intT := intZ * intSize + intX
+				var fltBest := fltDistArray[intT]
+				fltBest = minf(fltBest, fltDistArray[intZ * intSize + posmod(intX + 1, intSize)] + fltTexel)
+				fltBest = minf(fltBest, fltDistArray[posmod(intZ + 1, intSize) * intSize + intX] + fltTexel)
+				fltBest = minf(fltBest, fltDistArray[posmod(intZ + 1, intSize) * intSize + posmod(intX + 1, intSize)] + fltDiag)
+				fltBest = minf(fltBest, fltDistArray[posmod(intZ + 1, intSize) * intSize + posmod(intX - 1, intSize)] + fltDiag)
+				fltDistArray[intT] = fltBest
+		_set_progress("Finding the steps between clouds", 0.5 + 0.25 * float(intRound + 1))
+		await _maybe_yield()
+	for intT in intSize * intSize:
+		# Measured between texel middles: keep a texel's margin so bilinear reads stay safe.
+		fltSteadyArray[intT * 2 + 1] = clampf(fltDistArray[intT] - fltTexel, 0.0, 60000.0)
+	resData.fltCentreSteadyArray = fltSteadyArray
+	print("[DownhillClouds]   steps between clouds: %d of %d texels are step bands (%.0f%%)" % [intBandCount, intSize * intSize, 100.0 * intBandCount / float(intSize * intSize)])
 
 
 # ---------------------------------------------------------------------------
