@@ -179,13 +179,14 @@ inherited from NoiseTerrain: `tree_thin` faded each tree while the kept share fe
 never got their full window. Only 6% of them were solid at any distance, and 88% were part
 dissolved.
 
-The fade now runs from the top of the tree's rank band (`tree_band_top`: 1 for
-[0.25, 1), 0.25 for [0.0625, 0.25), and so on) down to its rank. The same change is in
-`tree_weights()`. Checked numerically: 99.9% of the finest trees are solid out to the density
-distance, and all of them are still gone when the share reaches 0.25, where the coarser cell
-without them swaps in. `tree_pop_test`: 0 pops.
+Fixed with the same change NoisyTerrain and FloatingIslands already have (from their own
+chats): finest-level ranks are squeezed into 0.25 to 0.325 for the fade, with the fade's lower
+edge at the squeezed rank. They are solid while all trees are kept, they still fade gently, and
+all are gone by 0.25 as before. The shader `tree_thin` and the CPU `tree_weights` match.
 
-**NoiseTerrain and FloatingIslands have the same bug** (same code); port this fix there.
+A first attempt (fading each tree from the top of its rank band down to its rank) made trees
+ranked near 1 vanish within a frame or two: NoisyTerrain's pop test went from 0 to 717 pops.
+It was replaced by the fix above.
 
 ## Known, not done
 
