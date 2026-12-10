@@ -97,9 +97,28 @@ Queries (on `DownhillTerrain`, scene coordinates): `get_height(x, z)`, `get_wate
 (-INF where there is no pool), `get_trend(x, z)` (the smooth slope with no ledges or hills),
 `get_downhill_direction(x, z)`, `get_ice(x, z)` (0 to 1, frozen pools on a snowy mountain),
 `get_trees_near(x, z, radius)` (the trees standing there, for bumping into them),
-`set_view_cells(n)` (change the view distance while running: small for a quick start), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
+`set_view_cells(n)` and `set_view_radius(m)` (change the view while running: small for a quick start), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
 `DownhillTerrainSettings` has the same in world coordinates, plus `relief(x, z)` (height above
 the slope) and `pools_in(x, z, size)`.
+
+## Race course (`course`)
+
+Turn on `course` for a groomed piste down the mountain (SnowTime's Slalom and Downhill
+race use it). It starts at `course_start` and follows the fall line (with the wander),
+swinging from side to side (`course_swing` metres, over `course_swing_length`), for
+`course_length` metres.
+
+- On the piste (`course_width`) the ledges, rises and small bumps are smoothed away
+  (`course_groom`), and there are no trees or pools.
+- Along each side there is a band of forest (`course_forest_band`, `course_forest_density`),
+  whatever the moisture.
+- After the finish the ground levels out into a run-out (`course_runout` long,
+  `course_runout_width` wide), for a village. The last stretch before the finish eases into it.
+- A straight lift line is cut through the trees from the run-out to beside the start
+  (`course_lift_offset` beside the piste's widest swing, `course_lift_width` wide).
+- For a game: `get_course_points()` (world x, z every 8 m, start to end of the run-out),
+  `get_course_finish_index()`, `get_lift_ends()`, `course_distance(x, z)`, `course_clear()`.
+- `tools/course_map.gd` draws a course from above and prints its slope and any trees on it.
 
 ## Floating origin
 
@@ -175,6 +194,14 @@ These work as in NoiseTerrain:
   `cache_memory_mb`, `merge_margin`).
 - **Trees:** a fixed world grid with distance fades, models and baked cards, your own
   `tree_mesh`, and `tree_detail_boost`. There are no trees in pools.
+- **Tree styles (as NoisyTerrain):** `tree_preset` picks the built-in tree (conifer, palm,
+  broadleaf, tall pine). On a snowy mountain each gets snow on its upward faces.
+  `tree_draw` picks models then cards, models only, or cards only.
+- **Tree impostors (as NoisyTerrain):** distant trees are octahedral impostors baked from the
+  tree model at start-up (the "Tree impostors" group; `impostor_layout` OFF = the old flat
+  card). They need a display; headless runs use the card.
+- **View radius:** `view_radius` (0 = off) keeps cells beyond that many metres coarse, for a
+  quick close view such as a title screen. `set_view_radius()` changes it while running.
 - **Renderers:** the `profile` setting (AUTO, FULL, LIGHT) and the Compatibility/web
   handling are the same.
 

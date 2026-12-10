@@ -225,6 +225,39 @@ through the trees, with occasional splits and joins, as a faster route.
 - Checked: `snow_check` (no trees on 331 sampled trail spots; trails about 8% of the ground),
   `trail_map` (winding pairs of paths that split and join).
 
+## Tree styles, impostors and view radius (SnowTime, second round)
+
+- Owner: trees "not looking the same as in the other noise terrain setups", and wanted to set
+  the tree style and amount. Brought over from NoisyTerrain: `tree_preset`, `tree_draw`,
+  the "Tree impostors" group, and `addons/downhill_terrain/impostor/` (TreeImpostor,
+  TreeImpostorBaker, ImpostorTestTrees and the normal-bake shaders; the lab files were
+  left out). `shaders/tree_impostor.gdshader` is NoisyTerrain's with the paths changed.
+- `ImpostorTestTrees.preset(index, snowy)`: conifer uses this repo's snow-laden model; the
+  others go through `snow_dress()`, which whitens faces that look up.
+- Class names are the same as NoisyTerrain's, so the two addons can't sit in one project.
+- `view_radius`: `_visit` stops splitting beyond it. Cells stay coarse, so there are no
+  holes. SnowTime's title went from 237 cells (8 s headless) to 109 (2.5 s).
+- Checked: `tools/screenshot.gd --snow --tree=N` (new `--tree` and `--impostors` options)
+  for conifer, broadleaf and tall pine.
+
+## Race course
+
+- For SnowTime's Slalom and Downhill race (owner: flags, trees to the sides, a wide piste,
+  end in a village, chairlifts). Settings group "Course"; built in `prepare()` by
+  `_make_course()`, after the wander waves.
+- Points every 8 m: a base line stepped along `downhill_direction`, pushed sideways by two
+  sines (eased to 0 at the start and the last 140 m). The run-out goes straight on.
+- `course_distance` uses a 32 m grid of nearby segments, padded by the piste, its edge and the
+  forest band, and a bounding box for a fast miss elsewhere.
+- `height()`: `_ground(..., groom)` scales ledges, rises, the small detail noise and rock
+  bumps by (1 - groom). Hills stay, so the piste edges never become walls. The run-out blends
+  to a flat level (`_runout_level`, the groomed height at the finish) and skips pools.
+- Trees: `course_forest` raises the cover in the bands (and skips the moisture checks there);
+  `course_clear` removes trees on the piste, the run-out and the lift cut. Kept in step in
+  `_build`, `_tree_at` and the vertex cover.
+- `tools/course_map.gd`: 1500 m course, 0 trees on the piste, run-out drops 9.6 m; 3000 m
+  twisty course, 1 uphill 8 m bit, steepest 36 degrees (hill sides).
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run
