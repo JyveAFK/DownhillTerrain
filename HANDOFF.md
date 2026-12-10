@@ -240,6 +240,24 @@ through the trees, with occasional splits and joins, as a faster route.
 - Checked: `tools/screenshot.gd --snow --tree=N` (new `--tree` and `--impostors` options)
   for conifer, broadleaf and tall pine.
 
+## Race course
+
+- For SnowTime's Slalom and Downhill race (owner: flags, trees to the sides, a wide piste,
+  end in a village, chairlifts). Settings group "Course"; built in `prepare()` by
+  `_make_course()`, after the wander waves.
+- Points every 8 m: a base line stepped along `downhill_direction`, pushed sideways by two
+  sines (eased to 0 at the start and the last 140 m). The run-out goes straight on.
+- `course_distance` uses a 32 m grid of nearby segments, padded by the piste, its edge and the
+  forest band, and a bounding box for a fast miss elsewhere.
+- `height()`: `_ground(..., groom)` scales ledges, rises, the small detail noise and rock
+  bumps by (1 - groom). Hills stay, so the piste edges never become walls. The run-out blends
+  to a flat level (`_runout_level`, the groomed height at the finish) and skips pools.
+- Trees: `course_forest` raises the cover in the bands (and skips the moisture checks there);
+  `course_clear` removes trees on the piste, the run-out and the lift cut. Kept in step in
+  `_build`, `_tree_at` and the vertex cover.
+- `tools/course_map.gd`: 1500 m course, 0 trees on the piste, run-out drops 9.6 m; 3000 m
+  twisty course, 1 uphill 8 m bit, steepest 36 degrees (hill sides).
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run

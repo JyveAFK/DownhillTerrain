@@ -128,6 +128,36 @@ extends Resource
 ## Slow side to side wobble added to both paths (metres), so lanes aren't evenly spaced.
 @export var trail_wobble: float = 60.0
 
+@export_group("Course")
+## A race course down the mountain (SnowTime's Slalom and Downhill race): a groomed piste
+## that winds down the fall line from course_start, with no trees on it and a band of forest
+## along each side, a flat run-out after the finish for a village, and a lift line cut
+## straight back up to the start. Built in prepare(); see get_course_points().
+@export var course: bool = false
+## Where the course starts (world x, z).
+@export var course_start: Vector2 = Vector2.ZERO
+## Metres from the start to the finish, measured along the course.
+@export var course_length: float = 1500.0
+## Width of the piste (metres, tree to tree).
+@export var course_width: float = 40.0
+## How far the course swings from side to side (metres) and over how far (metres for one
+## swing there and back). 0 = straight down the fall line.
+@export var course_swing: float = 30.0
+@export var course_swing_length: float = 260.0
+## How much of the ledges, rises and small bumps are smoothed away on the piste (0 to 1).
+@export_range(0.0, 1.0) var course_groom: float = 0.85
+## Metres of forest kept along each side of the piste, whatever the moisture (0 = as the
+## mountain grows them), and how thick it is (0 to 1).
+@export var course_forest_band: float = 30.0
+@export_range(0.0, 1.0) var course_forest_density: float = 0.5
+## The flat run-out after the finish: how long and how wide (metres).
+@export var course_runout: float = 320.0
+@export var course_runout_width: float = 300.0
+## The lift: how far beside the piste's widest swing it runs (metres; the sign picks the
+## side; 0 = no lift), and the width of the cut through the trees under it.
+@export var course_lift_offset: float = 60.0
+@export var course_lift_width: float = 12.0
+
 @export_group("Cell overrides")
 @export var overrides: Array[DownhillTerrainCellOverride] = []
 
@@ -153,6 +183,20 @@ var _dir := Vector2(0.0, -1.0) # Downhill direction in (x, z).
 # Wander waves: each is Vector4(kx, kz, phase, amplitude), u += amplitude * sin(kx x + kz z + phase).
 var _waves: Array[Vector4] = []
 var _pool_cache := {} # Vector2i -> pool info (see _pool_info)
+# The course (see the Course group): points every _COURSE_STEP metres from the start through
+# the finish and the run-out, a grid of which segments are near each square, and its bounds.
+const _COURSE_STEP := 8.0
+const _COURSE_GRID := 32.0
+var _course_pts := PackedVector2Array()
+var _course_grid := {} # Vector2i -> PackedInt32Array of segment indices
+var _course_box := Rect2()
+var _course_finish := 0 # Index of the finish point.
+var _course_live := false # False while the course itself is being worked out.
+var _runout_from := Vector2.ZERO
+var _runout_dir := Vector2.ZERO
+var _runout_level := 0.0
+var _lift_a := Vector2.ZERO # Bottom (by the village) and top (by the start) of the lift.
+var _lift_b := Vector2.ZERO
 var _pool_mutex := Mutex.new()
 
 
@@ -193,6 +237,7 @@ func prepare() -> void:
 	_dir = Vector2(sin(heading), -cos(heading))
 	_make_waves()
 	_pool_cache.clear()
+	_make_course()
 	_cells.clear()
 	for o in overrides:
 		if o == null or o.height_map == null:
@@ -318,7 +363,18 @@ func rock_patch(x: float, z: float) -> float:
 ## Ground height in metres at a world position. Safe on any thread after prepare().
 func height(x: float, z: float) -> float:
 	var u := along(x, z)
-	var h := _ground(x, z, u)
+	var groom := 0.0
+	var runout := 0.0
+	if _course_live:
+		var d := course_distance(x, z)
+		groom = course_groom * (1.0 - smoothstep(course_width * 0.5, course_width * 0.5 + 30.0, d))
+		runout = _runout_weight(x, z)
+	var h := _ground(x, z, u, groom)
+	if runout > 0.0:
+		h = lerpf(h, _runout_height(x, z), runout)
+		return h # no pools on the run-out
+	if groom > 0.0:
+		return h # nor on the piste
 	if pools and pool_chance > 0.0:
 		var p := _pool_at(x, z)
 		if not p.is_empty():
@@ -410,8 +466,10 @@ func pools_in(x0: float, z0: float, size: float) -> Array:
 	return out
 
 
-func _ground(x: float, z: float, u: float) -> float:
+## `groom` (0 to 1) smooths away the ledges, rises and small bumps (the course's piste).
+func _ground(x: float, z: float, u: float, groom := 0.0) -> float:
 	var h := -_slope * u
+	var keep := 1.0 - groom
 	# Ledges: the fall comes in steps. f runs 0 to 1 across one step; along the shelf the
 	# ground falls ledge_shelf_fall of the step, then the rest in the drop (eased at both ends).
 	# Only the difference from the smooth slope is added, so the average fall is unchanged.
@@ -423,7 +481,7 @@ func _ground(x: float, z: float, u: float) -> float:
 			var drop := 1.0 - ledge_drop_share
 			var s := clampf((f - drop) / ledge_drop_share, 0.0, 1.0)
 			var g := ledge_shelf_fall * f + (1.0 - ledge_shelf_fall) * s * s * s * (s * (s * 6.0 - 15.0) + 10.0)
-			h -= region * _slope * ledge_spacing * (g - f)
+			h -= region * _slope * ledge_spacing * (g - f) * keep
 	# Rises: inside rise areas, the ground climbs slowly against the slope, then drops steeply.
 	if rise_amount > 0.0 and rise_length > 0.0:
 		var area := _rise_area.get_noise_2d(x, z) * 0.9 + 0.5
@@ -440,18 +498,18 @@ func _ground(x: float, z: float, u: float) -> float:
 			else:
 				var d := (f - climb) / rise_drop_share
 				lift = 1.0 - d * d * (3.0 - 2.0 * d)
-			h += strength * rise_height * lift
+			h += strength * rise_height * lift * keep
 	# Hills.
 	var b := _biome.get_noise_2d(x, z) * 0.9 + 0.5
 	var rough := _lut(_rough_lut, b)
 	var d := _detail.get_noise_2d(x, z)
 	var r := _ridge.get_noise_2d(x, z) * 0.5 + 0.5
-	var hills := rough * detail_height * (d * 0.5 + ridge_amount * (r * r - 0.3)) + d * 10.0
+	var hills := rough * detail_height * (d * 0.5 + ridge_amount * (r * r - 0.3)) + d * 10.0 * keep
 	# Rock patches: rough, broken ground.
 	if rock_patch_relief > 0.0:
 		var patch := rock_patch(x, z)
 		if patch > 0.0:
-			hills += patch * rock_patch_relief * (_rock_bumps.get_noise_2d(x, z) * 0.5 + 0.5)
+			hills += patch * rock_patch_relief * (_rock_bumps.get_noise_2d(x, z) * 0.5 + 0.5) * keep
 	if not _cells.is_empty():
 		hills = _override(x, z, hills)
 	return h + hills
@@ -561,6 +619,157 @@ func _cut_pool(h: float, x: float, z: float, p: Dictionary) -> float:
 	t = t * t * (3.0 - 2.0 * t)
 	var beach := level - 0.25 + (d - shore) * 0.15
 	return minf(h, lerpf(beach, h, t))
+
+
+# ---------------------------------------------------------------- the course
+
+## Works out the course: down the fall line from course_start, swinging from side to side,
+## then the run-out, the lift and the lookup grid.
+func _make_course() -> void:
+	_course_live = false
+	_course_pts = PackedVector2Array()
+	_course_grid.clear()
+	if not course or course_length <= 0.0:
+		return
+	var a := TAU * _hash01(seed, 3, 901)
+	var b := TAU * _hash01(seed, 3, 902)
+	var swing_len := maxf(course_swing_length, 20.0)
+	# The fall line from the start, then each point pushed sideways by the swing (eased in
+	# over the first stretch so the start is straight).
+	var base := course_start
+	var total := course_length + course_runout
+	var count := int(ceil(total / _COURSE_STEP)) + 1
+	_course_finish = int(round(course_length / _COURSE_STEP))
+	var last_dir := Vector2.ZERO
+	for i in count:
+		var s := float(i) * _COURSE_STEP
+		var d := downhill_direction(base.x, base.y)
+		if i > _course_finish:
+			d = last_dir # the run-out goes straight on
+		last_dir = d
+		var side := Vector2(-d.y, d.x)
+		var ease := smoothstep(0.0, 120.0, s) * (1.0 - smoothstep(course_length - 140.0, course_length - 20.0, s))
+		var swing := course_swing * ease * (0.7 * sin(TAU * s / swing_len + a) + 0.3 * sin(TAU * s / (swing_len * 0.47) + b))
+		_course_pts.append(base + side * swing)
+		base += d * _COURSE_STEP
+	# Run-out and lift.
+	_runout_from = _course_pts[_course_finish]
+	_runout_dir = (_course_pts[count - 1] - _runout_from).normalized()
+	# The lift runs straight, parallel to the line from the start to the finish, far enough
+	# to the side that it never crosses the winding piste.
+	var bottom := _runout_from + _runout_dir * course_runout * 0.35
+	var line_dir := (bottom - _course_pts[0]).normalized()
+	var line_side := Vector2(-line_dir.y, line_dir.x) * signf(course_lift_offset if course_lift_offset != 0.0 else 1.0)
+	var furthest := 0.0
+	for i in _course_finish + 1:
+		furthest = maxf(furthest, (_course_pts[i] - _course_pts[0]).dot(line_side))
+	var off := furthest + course_width * 0.5 + absf(course_lift_offset)
+	_lift_a = bottom + line_side * off
+	_lift_b = _course_pts[0] - line_dir * 30.0 + line_side * off
+	# The grid: each segment goes in every square it might be the nearest piste for.
+	var pad := course_width * 0.5 + 34.0 + course_forest_band
+	_course_box = Rect2(_course_pts[0], Vector2.ZERO)
+	for i in count - 1:
+		var p := _course_pts[i]
+		var q := _course_pts[i + 1]
+		_course_box = _course_box.expand(p).expand(q)
+		for gz in range(floori((minf(p.y, q.y) - pad) / _COURSE_GRID), floori((maxf(p.y, q.y) + pad) / _COURSE_GRID) + 1):
+			for gx in range(floori((minf(p.x, q.x) - pad) / _COURSE_GRID), floori((maxf(p.x, q.x) + pad) / _COURSE_GRID) + 1):
+				var key := Vector2i(gx, gz)
+				var list: PackedInt32Array = _course_grid.get(key, PackedInt32Array())
+				list.append(i)
+				_course_grid[key] = list
+	_course_box = _course_box.grow(pad)
+	# The run-out's level: the ground at the finish (groomed), before the run-out exists.
+	_course_live = true
+	_runout_level = _ground(_runout_from.x, _runout_from.y, along(_runout_from.x, _runout_from.y), course_groom)
+	print("[DownhillTerrain] course: %.0f m with a %.0f m run-out, %d points, lift %.0f m" % [
+		course_length, course_runout, _course_pts.size(), _lift_a.distance_to(_lift_b) if course_lift_offset != 0.0 else 0.0])
+
+
+## Metres from a world position to the middle of the course's piste (INF far from it, or
+## with no course). Safe on any thread after prepare().
+func course_distance(x: float, z: float) -> float:
+	if not _course_live or not _course_box.has_point(Vector2(x, z)):
+		return INF
+	var list: PackedInt32Array = _course_grid.get(Vector2i(floori(x / _COURSE_GRID), floori(z / _COURSE_GRID)), PackedInt32Array())
+	var best := INF
+	var p := Vector2(x, z)
+	for i in list:
+		best = minf(best, _segment_distance(p, _course_pts[i], _course_pts[i + 1]))
+	return best
+
+
+## Metres from a world position to the middle of the cut under the lift (INF with none).
+func lift_distance(x: float, z: float) -> float:
+	if not _course_live or course_lift_offset == 0.0:
+		return INF
+	return _segment_distance(Vector2(x, z), _lift_a, _lift_b)
+
+
+## True where the course keeps the ground clear of trees (the piste, the run-out, the lift).
+func course_clear(x: float, z: float) -> bool:
+	if not _course_live:
+		return false
+	if course_distance(x, z) < course_width * 0.5 + 3.0:
+		return true
+	if lift_distance(x, z) < course_lift_width * 0.5:
+		return true
+	return _runout_weight(x, z) > 0.3
+
+
+## 0 to 1: how much forest the course wants at a world position (the bands along its sides).
+func course_forest(x: float, z: float) -> float:
+	if not _course_live or course_forest_band <= 0.0:
+		return 0.0
+	var d := course_distance(x, z) - course_width * 0.5 - 3.0
+	if d < 0.0 or d > course_forest_band:
+		return 0.0
+	return course_forest_density * (1.0 - smoothstep(course_forest_band * 0.7, course_forest_band, d))
+
+
+## The course's points (world x, z), every 8 m from the start through the run-out.
+func get_course_points() -> PackedVector2Array:
+	return _course_pts
+
+
+## Index in get_course_points() of the finish line.
+func get_course_finish_index() -> int:
+	return _course_finish
+
+
+## The lift's bottom (by the run-out) and top (by the start), world x, z.
+func get_lift_ends() -> PackedVector2Array:
+	return PackedVector2Array([_lift_a, _lift_b]) if _course_live and course_lift_offset != 0.0 else PackedVector2Array()
+
+
+## How much a position is on the run-out (0 to 1): from a little before the finish to its end,
+## across its width, eased at every edge.
+func _runout_weight(x: float, z: float) -> float:
+	if course_runout <= 0.0:
+		return 0.0
+	var rel := Vector2(x, z) - _runout_from
+	var t := rel.dot(_runout_dir)
+	if t < -160.0 or t > course_runout + 260.0:
+		return 0.0
+	var q := absf(rel.dot(Vector2(-_runout_dir.y, _runout_dir.x)))
+	var w := smoothstep(-160.0, 0.0, t) * (1.0 - smoothstep(course_runout, course_runout + 260.0, t))
+	return w * (1.0 - smoothstep(course_runout_width * 0.5, course_runout_width * 0.5 + 200.0, q))
+
+
+## The run-out's ground: level after the finish (falling a little), and before it a gentler
+## slope than the mountain's, so the last stretch eases out onto the flat.
+func _runout_height(x: float, z: float) -> float:
+	var t := (Vector2(x, z) - _runout_from).dot(_runout_dir)
+	if t < 0.0:
+		return _runout_level - t * _slope * 0.6
+	return _runout_level - t * 0.03
+
+
+static func _segment_distance(p: Vector2, a: Vector2, b: Vector2) -> float:
+	var ab := b - a
+	var t := clampf((p - a).dot(ab) / maxf(ab.length_squared(), 0.0001), 0.0, 1.0)
+	return p.distance_to(a + ab * t)
 
 
 static func _hash01(x: int, y: int, salt: int) -> float:

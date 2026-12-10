@@ -285,17 +285,19 @@ func _tree_at(s: DownhillTerrainSettings, fx: int, fz: int, fine_size: float) ->
 	var wx := (float(fx) + _hash(fx, fz, 11)) * fine_size
 	var wz := (float(fz) + _hash(fx, fz, 12)) * fine_size
 	var moist := s.moisture(wx, wz)
-	if moist <= wet:
+	var band := s.course_forest(wx, wz) if s.course else 0.0
+	if moist <= wet and band <= 0.0:
 		return Vector3.ZERO
 	var ht := s.height(wx, wz)
 	var slope_x := s.height(wx + 15.0, wz) - ht
 	var slope_z := s.height(wx, wz + 15.0) - ht
 	var cover := ground_cover(s, moist, s.rock_patch(wx, wz), 15.0 / sqrt(slope_x * slope_x + slope_z * slope_z + 225.0)).x
+	cover = maxf(cover, band)
 	if cover <= 0.02 or _hash(fx, fz, 13) > pow(cover, 0.6):
 		return Vector3.ZERO
 	if ht < s.water_level(wx, wz) + 0.5:
 		return Vector3.ZERO
-	if s.on_trail(wx, wz):
+	if s.on_trail(wx, wz) or (s.course and s.course_clear(wx, wz)):
 		return Vector3.ZERO
 	return Vector3(wx, wz, tree_height * (0.7 + 0.6 * _hash(fx, fz, 15)))
 
@@ -935,6 +937,11 @@ func _build(key: Vector3i) -> void:
 			if s.trails and cover.x > 0.0:
 				# Open ground along the trails (no forest-floor or canopy tint there).
 				cover.x *= smoothstep(s.trail_width * 0.5, s.trail_width * 0.5 + 6.0, s.trail_distance(wx, wz))
+			if s.course:
+				# The forest bands along a course are tinted too; the piste is open.
+				cover.x = maxf(cover.x, s.course_forest(wx, wz))
+				if s.course_clear(wx, wz):
+					cover.x = 0.0
 			var v := j * vw + i
 			vertices[v] = Vector3(float(i) * step, h, float(j) * step)
 			normals[v] = normal
@@ -1025,7 +1032,8 @@ func _build(key: Vector3i) -> void:
 				var gz := key.z * t + tj
 				# Quick skip: moisture barely changes across one square, so a square well
 				# below the forest threshold at its centre has no trees anywhere in it.
-				if s.moisture((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) < wet - 0.03:
+				if s.moisture((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) < wet - 0.03 \
+						and not (s.course and s.course_distance((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) < s.course_width * 0.5 + s.course_forest_band + square):
 					continue
 				var fx := gx
 				var fz := gz
@@ -1037,7 +1045,8 @@ func _build(key: Vector3i) -> void:
 				var wz := (float(fz) + _hash(fx, fz, 12)) * fine_size
 				# Forest test on the true ground, not this cell's mesh, so every level agrees.
 				var moist := s.moisture(wx, wz)
-				if moist <= wet:
+				var band := s.course_forest(wx, wz) if s.course else 0.0 # forest along a course
+				if moist <= wet and band <= 0.0:
 					continue
 				var ht := s.height(wx, wz)
 				# Slope across about 15 m, like a mid-detail cell sees it: small bumps don't
@@ -1045,11 +1054,12 @@ func _build(key: Vector3i) -> void:
 				var slope_x := s.height(wx + 15.0, wz) - ht
 				var slope_z := s.height(wx, wz + 15.0) - ht
 				var cover := ground_cover(s, moist, s.rock_patch(wx, wz), 15.0 / sqrt(slope_x * slope_x + slope_z * slope_z + 225.0)).x
+				cover = maxf(cover, band)
 				if cover <= 0.02 or _hash(fx, fz, 13) > pow(cover, 0.6):
 					continue
 				if ht < s.water_level(wx, wz) + 0.5: # Not in a pool.
 					continue
-				if s.on_trail(wx, wz): # Not on a trail.
+				if s.on_trail(wx, wz) or (s.course and s.course_clear(wx, wz)): # Not on a trail or the piste.
 					continue
 				# Rank: the coarsest level that still holds this tree sets its range, so the
 				# distance thinning drops trees in the same order the coarse cells do.

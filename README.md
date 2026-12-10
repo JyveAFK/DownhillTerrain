@@ -101,6 +101,25 @@ Queries (on `DownhillTerrain`, scene coordinates): `get_height(x, z)`, `get_wate
 `DownhillTerrainSettings` has the same in world coordinates, plus `relief(x, z)` (height above
 the slope) and `pools_in(x, z, size)`.
 
+## Race course (`course`)
+
+Turn on `course` for a groomed piste down the mountain (SnowTime's Slalom and Downhill
+race use it). It starts at `course_start` and follows the fall line (with the wander),
+swinging from side to side (`course_swing` metres, over `course_swing_length`), for
+`course_length` metres.
+
+- On the piste (`course_width`) the ledges, rises and small bumps are smoothed away
+  (`course_groom`), and there are no trees or pools.
+- Along each side there is a band of forest (`course_forest_band`, `course_forest_density`),
+  whatever the moisture.
+- After the finish the ground levels out into a run-out (`course_runout` long,
+  `course_runout_width` wide), for a village. The last stretch before the finish eases into it.
+- A straight lift line is cut through the trees from the run-out to beside the start
+  (`course_lift_offset` beside the piste's widest swing, `course_lift_width` wide).
+- For a game: `get_course_points()` (world x, z every 8 m, start to end of the run-out),
+  `get_course_finish_index()`, `get_lift_ends()`, `course_distance(x, z)`, `course_clear()`.
+- `tools/course_map.gd` draws a course from above and prints its slope and any trees on it.
+
 ## Floating origin
 
 The ground keeps falling, so the origin shifts up and down as well as sideways: when the
