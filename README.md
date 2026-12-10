@@ -1,0 +1,154 @@
+# DownhillTerrain
+
+Endless height-based terrain for Godot 4 that always runs downhill. Hills still point straight
+up and trees stay upright; only the overall trend is tilted, so hills come out lopsided
+(gentle on the uphill side, steep on the downhill side). On the slope there are shelves and
+drops, occasional rises that climb and then fall away, grass, rock, forest and small pools.
+Clouds are volumetric and follow the slope down.
+
+Forked from NoiseTerrain (no shared files: both can sit in one project). The clouds are a
+modified copy of WebSDFCloud (MIT, see `addons/downhill_terrain/clouds/LICENSE`).
+
+Open the project and run `demo/demo.tscn`. Built and tested in Godot 4.5.1, Forward+ and
+Compatibility. Everything is GDScript and shaders.
+
+**Demo keys:** right mouse (or Tab) to look, WASD to fly, Q/E down/up, Shift for speed, mouse
+wheel to change speed. **F** = autopilot down the fall line (follows the downhill direction at
+a height above the land, so you can watch it go downhill forever). **B** = drop a boulder ahead
+(balls roll, blocks slide).
+
+## The pieces
+
+| Node / resource | What it does |
+| --- | --- |
+| `DownhillTerrain` | Streams the ground in cells around a target, on worker threads. Trees, pool water, collision, floating origin (sideways and vertical). |
+| `DownhillTerrainSettings` | The recipe: slope, wander, ledges, rises, hills, pools, ground cover, cell overrides. |
+| `DownhillTerrainCellOverride` | Drops a height-map texture (or its own unique noise) into one cell, on the slope. |
+| `DownhillTerrainAtmosphere` | Gives the clouds the slope, passes on origin shifts, keeps the depth haze below the slope, matches fog and sky. |
+| `DownhillCloudRenderer` | The volumetric clouds (WebSDFCloud copy), tilted to follow the slope. |
+
+## The slope (`DownhillTerrainSettings`)
+
+height = slope + ledges + rises + hills, then pools are cut in, then cell overrides.
+
+- **Slope:** `tilt_degrees` (default 10, up to 35). The heights are pushed down, not rotated.
+  About 3 to 15 degrees reads as "always downhill" with proper hills; above about 25 the hills
+  need to be much taller (`detail_height`) to stick up at all, because a hill only rises if
+  its sides are steeper than the tilt.
+- **Direction:** `downhill_heading` (0 = towards -Z, Godot's forward; 90 = towards +X).
+- **Wander:** `wander_degrees` (default 0 = straight) swings the downhill direction from place
+  to place by up to that angle, over `wander_scale` metres. Follow the fall line and your path
+  curves like a huge winding valley but always goes down (checked: 40 km along the fall line
+  at 30 degrees of wander, heading swings between +15 and -31 degrees, every step down).
+  It is made of three slow sine waves, so the clouds can follow exactly the same slope.
+- **Ledges:** in some regions (`ledge_region_scale`) the fall comes in steps, `ledge_spacing`
+  apart: tilted shelves (`ledge_shelf_fall` of each step's fall) and steep drops
+  (`ledge_drop_share` of each step's length). `ledge_wobble` bends the drop lines;
+  `ledge_strength` 0 turns ledges off. The average fall is unchanged.
+- **Rises:** `rise_amount` (default 0.18) sets how common they are. In a rise the ground climbs
+  against the slope for `rise_length`, by up to `rise_height`, then drops away steeply on the far side.
+- **Hills:** biome noise through `roughness_curve` says how hilly; detail and ridged noise
+  make the hills (`detail_scale`, `detail_height`, `ridge_amount`).
+- **Pools:** one possible pool per `pool_spacing` square. The ground round its rim is sampled;
+  the pool is only kept if the rim is level enough (`pool_max_tilt`), which means shelves and
+  flat hollows, so there is not much water. A bowl is cut below the water, the shore is
+  irregular, and the uphill side gets a bank.
+- **Ground:** grass (dry to lush by moisture), forest where it is wet (`forest_amount`), rock
+  on rock patches (`rock_patch_amount`, rough broken ground) and on anything more than
+  `rock_steepness` degrees steeper than the slope (the ledge drops and rise faces). No beaches,
+  snow or tree line: nothing depends on how high the ground is.
+
+Queries (on `DownhillTerrain`, scene coordinates): `get_height(x, z)`, `get_water_level(x, z)`
+(-INF where there is no pool), `get_trend(x, z)` (the smooth slope with no ledges or hills),
+`get_downhill_direction(x, z)`, `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
+`DownhillTerrainSettings` has the same in world coordinates, plus `relief(x, z)` (height above
+the slope) and `pools_in(x, z, size)`.
+
+## Floating origin
+
+The ground keeps falling, so the origin shifts up and down as well as sideways: when the
+target is `shift_distance` (8192 m) away sideways, or half that up or down. Every cell's
+vertices are stored relative to its own base height (the slope at its middle), so a cell far
+down the slope is as precise as one at the start. Checked: 54 km across and 5 km down with 7
+shifts, no holes, no double draws, every cell at the right height, heights the same before
+and after.
+
+On a shift, the target and every Node3D in `shift_group` (default `downhill_shift`) move with
+the world; `origin_shifted(offset)` fires for anything else. The atmosphere node passes the
+shift on to the clouds.
+
+## Collision and sliding
+
+Cells of `collision_cell_size` (256 m) or smaller get trimesh collision, with a physics
+material of `ground_friction` (default 0.05) and `ground_bounce`. Godot Physics uses the lower
+of the two bodies' frictions, so things slide down the slope by default. Checked: blocks and
+balls dropped on the 10 degree slope moved 29 to 88 m downhill in 12 s, none fell through.
+Raise `ground_friction` above tan(tilt) (0.18 at 10 degrees) if things should stay put.
+Kept (hidden) cells have their collision switched off.
+
+## Clouds and haze
+
+The clouds are the WebSDFCloud renderer (SDF sphere tracing, half-resolution raymarch,
+temporal blending, depth-aware composite), with these changes:
+
+- **Tilted:** the cloud slab is measured as height above the terrain's slope
+  (`clouds/shaders/cloud_tilt.gdshaderinc`, including the wander waves), so the layers fall
+  with the ground and stay the same height above it however far you go. `set_slope()` on the
+  renderer takes the slope; `DownhillTerrainAtmosphere` calls it from the settings.
+- **Floating origin:** the slope at the origin is folded into the slab heights and wave
+  phases in double precision on the CPU, so the shader's numbers stay small.
+- **Scattered layers:** `DownhillCloudData.fltLayerBaseArray` (900, 2500, 4300 m above the
+  slope) and `fltLayerShareArray`; each cloud picks a layer, with clear air between.
+  Coverage is lower (0.3) for scattered cloud. Re-bake with `tools/bake_clouds.gd` after
+  changing them (the baked volume is saved in `clouds/baked/cloud_data.res`).
+- **CPU queries** (`get_cloud_distance`, `get_cloud_density`) take scene positions and handle
+  the slope and origin.
+
+**Depth haze:** `DownhillTerrainAtmosphere` keeps the Environment's height fog
+`haze_start_below` metres under the slope beneath the camera, so land far down the slope fades
+into haze instead of showing where the cells end. It also copies the sky's horizon colour
+into the fog, and the fog colour into the sky below the horizon.
+
+**MSAA:** in testing (Godot 4.5.1, Forward+), with MSAA on the clouds could not see the scene
+depth and drew over near meshes. The project uses FXAA instead, and the renderer warns if MSAA
+is on. `tools/cloud_depth_test.gd` checks it on your machine (a box in front of the clouds).
+
+## Cells, cache, trees, renderers
+
+These work as in NoiseTerrain:
+
+- **Cells:** a quadtree of cells around the target (4096 m down to 128 m), built on worker
+  threads, swapped only when replacements are ready, with skirts over the cracks.
+- **Cache:** kept cells are reused when you come back (`keep_distance_factor`,
+  `cache_memory_mb`, `merge_margin`).
+- **Trees:** a fixed world grid with distance fades, models and baked cards, your own
+  `tree_mesh`, and `tree_detail_boost`. There are no trees in pools.
+- **Renderers:** the `profile` setting (AUTO, FULL, LIGHT) and the Compatibility/web
+  handling are the same.
+
+To try Compatibility on desktop: `godot --rendering-method gl_compatibility --path .`
+
+## Tools
+
+- `tools/build_demo.gd`: rebuilds the demo scene and settings.
+- `tools/bake_clouds.gd`: bakes the cloud volume (`-- --seed=N`).
+- `tools/height_check.gd`: a profile down the fall line, pool counts, the cost of one height
+  sample, and a shaded relief map (`-- --wander=30 --size=24000 --out=path.png`).
+- `tools/stream_test.gd`: flies diagonally downhill, headless. Checks for holes and double
+  draws, that heights stay the same across origin shifts, and that cells sit at the right
+  height.
+- `tools/cache_test.gd`: cache round trip, keep distance, hover flicker, collision on kept
+  cells, and a floating origin that shifts downhill and back.
+- `tools/slide_test.gd`: drops blocks and balls and reports how far they slide
+  (`-- --friction=0.2`).
+- `tools/cloud_depth_test.gd`: the clouds hide behind a near box (`-- --nomsaa` to compare).
+- `tools/tree_subset_test.gd` and `tools/tree_pop_test.gd`: tree consistency and popping.
+- `tools/screenshot.gd`: renders views (`--view=name:x:above:z:pitch:yaw`, `--pool`,
+  `--tilt=N`, `--wander=N`, `--noclouds`).
+
+## Not done yet
+
+- Pools are plain discs with a cut bowl; there are no streams or waterfalls between them.
+- Ground cells swap detail in one step (trees fade).
+- Noise is sampled in single precision, so very far out (thousands of km) fine detail would
+  start to step, as in NoiseTerrain.

@@ -1,0 +1,137 @@
+# DownhillTerrain: handoff notes (10 Dec 2026, first version)
+
+For whoever continues this project (person or AI). Read with `README.md`. These notes describe
+the design and the reasons for it; the exact values are in the code, which is the reference.
+
+## Goal and decisions (from the owner)
+
+- Tilt the whole terrain so it looks like it goes downhill forever. Trees still point up.
+  Hills stick up, but the trend is always downhill. Lopsided hills are the wanted look.
+- Approach chosen: **add a ramp to the heights** (a shear), not a rotation. It stays purely
+  height-based, hills stay vertical, and no overhangs appear.
+- Water: only occasional small pools, where a ledge can hold them. Not much water.
+- Biomes: no beaches, no snow, no tree line. Grass, rock, forest areas and small pools.
+- Ground shape: mix it up, with ledges and very occasional rises that climb and then drop
+  steeply on the far side, still height-based.
+- Clouds: not the NoiseTerrain sky clouds. Use the owner's WebSDFCloud
+  (github.com/JyveAFK/WebSDFCloud) with occasional scattered layers. **Keep a modified copy in
+  this project; leave that repo alone.**
+- Floating origin must handle the endless fall (vertical shifts).
+- Fog and coarse cells hide how deep the land goes.
+- Things slide downhill by default.
+- One downhill direction only (no cone). "Wander" (the downhill direction swinging from place
+  to place) is an option to try, off by default.
+- A new project, forked from NoiseTerrain ("DownhillTerrain"), pushed to
+  github.com/JyveAFK/DownhillTerrain.
+- Long-running work must show progress (stage, counts or %, console lines).
+- Code style: the forked NoiseTerrain code keeps its snake_case style. The cloud copy keeps the
+  owner's type-prefixed camelCase (fltX, vc3Y, ...). New code follows whichever file it is in.
+
+## Files
+
+| File | Role |
+| --- | --- |
+| `addons/downhill_terrain/downhill_terrain_settings.gd` | The height recipe: slope, wander, ledges, rises, hills, rock relief, pools, overrides; `trend`, `along`, `downhill_direction`, `relief`, `water_level`, `pools_in`, `get_waves`. |
+| `addons/downhill_terrain/downhill_terrain.gd` | Streaming node (from NoiseTerrain). Changed: 3D floating origin, per-cell base height, ground cover (forest/rock), pool water meshes, collision, `shift_group`, queries. |
+| `addons/downhill_terrain/downhill_terrain_cell_override.gd` | As NoiseTerrain, but it replaces or adds to the hills, not the slope. |
+| `addons/downhill_terrain/downhill_terrain_atmosphere.gd` | Slope for the clouds, origin shifts to the clouds, depth haze, fog and sky matching. |
+| `addons/downhill_terrain/shaders/terrain.gdshader` | Grass/forest/rock from vertex colour (r moisture, g forest, b rock); no height bands, no cloud shadows. |
+| `addons/downhill_terrain/shaders/water.gdshader` | NoiseTerrain's water, used for the pool discs (`clear_depth` 5). |
+| `addons/downhill_terrain/shaders/tree*.gdshader*` | Unchanged from NoiseTerrain. |
+| `addons/downhill_terrain/clouds/` | WebSDFCloud copy, renamed `DownhillCloud*`. Added `cloud_tilt.gdshaderinc`, `set_slope()`, layers in the data and baker, a debug view 3 (scene distance) in the composite, and the MSAA warning. |
+| `demo/` | `demo.tscn` (built by `tools/build_demo.gd`), `fly_camera.gd` (F autopilot, B boulders), `hud.gd`. |
+| `tools/` | See the README. |
+
+## How the slope works (the key maths)
+
+- `along(x, z)` = x·dir.x + z·dir.y + Σ wave.w · sin(wave.x·x + wave.y·z + wave.z).
+  `trend` = −tan(tilt) · along. `dir` = (sin heading, −cos heading).
+- The wander uses 3 sine waves at 62°, −71° and 78° to the downhill direction, with lengths
+  scale × (1, 1.618, 2.618) and weights 0.5/0.3/0.2. Amplitudes are set so the sideways
+  gradient sums to tan(wander_degrees). The along-slope part stays below 1, so `along` always
+  increases down the fall line (always downhill). They are sines, not noise, so the GPU can
+  evaluate the identical slope for the clouds.
+- Ledges add only the difference from the smooth slope:
+  −region · s · spacing · (g(f) − f), where f is the position within a step and
+  g(f) = shelf_fall · f + (1 − shelf_fall) · smootherstep over the last `drop_share` of f.
+  The region (low-frequency noise) fades ledges in and out, and wobble noise is added to
+  `along` so the drop lines bend.
+- Rises: inside the rise-area noise blobs, a sawtooth along `along` (period `rise_length`)
+  climbs for (1 − drop_share), then drops (smoothstep), scaled by `rise_height`.
+- Hills: roughness(biome) × detail_height × (fbm · 0.5 + ridge · (ridged² − 0.3)) + fbm · 10.
+  This is roughly zero-mean, so the hills sit on the slope.
+- Pools: one candidate per `pool_spacing` square, kept by hash with probability
+  `pool_chance`. The middle and radius come from hashes, and the radius plus bank stays inside
+  the square, so a point only checks one pool. The rim is sampled at 12 points:
+  level = min − 0.35, and the pool is kept only if max − min ≤ `pool_max_tilt` and the middle
+  is not a pit.
+  - The shore wobbles (3rd and 5th harmonics) and stays inside 0.95 × radius, so the water
+    disc (radius + 1) always ends under the bank.
+  - Pool info is cached per square behind a mutex (cleared above 20000 entries), because
+    worker threads ask for it constantly near pools.
+- Cells store vertices relative to `base` = round(trend at the cell's middle). The node sits
+  at base − origin_y. Trees are relative to the same base.
+- The vertical floating-origin shift snaps the target's y to 256 m; sideways it snaps to whole
+  cells, so shader texture patterns stay continuous.
+
+## Clouds: what was changed in the copy
+
+- `cloud_y(p) = p.y + dot(s·dir, p.xz) + Σ s·wave.w·sin(k·p.xz + phase)`; the slab bottom and
+  top become `bottom − base`. Here base = O.y + s·dot(dir, O.xz) (O = the clouds'
+  vc3WorldOffset), and phase = k·O.xz + φ mod 2π. All of this is worked out on the CPU in
+  doubles.
+- `slab_range` intersects the tilted slab linearly (ignoring the waves), with the slab widened
+  by the largest the waves can bend it (`fltTiltWaveMax`). Shape and detail sampling, the sun
+  march and ambient height all use cloud space. Reprojection still uses scene positions.
+- Detail noise offsets use (O.x, base, O.z), so the billows don't jump on a vertical shift.
+- The atmosphere node compares the terrain's origin with the clouds' offset when it first sets
+  the slope, and shifts the clouds to match.
+- Layers: `_pick_layer` in the baker picks a base from `fltLayerBaseArray`, weighted by
+  `fltLayerShareArray`. Defaults: coverage 0.3, towers 0.04, deck 0.18.
+
+## Checked (Godot 4.5.1, software rendering: lavapipe Vulkan and llvmpipe GL)
+
+- `height_check`: one height sample ≈ 4 µs. About 1,100 pools in 40 × 40 km. With 30° of
+  wander, 40 km down the fall line drops on every 100 m step (at least 14 m) while the
+  heading swings from +15° to −31°.
+- `stream_test` (4.2 km/s diagonally downhill): 7 origin shifts to (53248, −4864, −28672);
+  0 double draws, 0 frames without ground; the height at a fixed world point was the same
+  before and after; 381 cells, 0 at the wrong height.
+- `cache_test`:
+  - 1 km round trip: 347 of 379 cells are the same cells, 0 rebuilds.
+  - 5 km trip: 321 kept cells, 51 MB, peaking at 53 MB.
+  - Hovering: 0 changes, including across a 256 m cell's split distance.
+  - Kept cells with live collision bodies: 0.
+  - Floating origin downhill and back: 0 cells out of place, including their height.
+  - Kept cells were never visible.
+- `slide_test` (friction 0.05, 10°): blocks and balls moved 11–88 m downhill in 12 s (plus
+  sideways where hills tilt them); 0 frames below the ground.
+- `tree_subset_test`: 6,058 coarse trees checked, none missing, none differing. Cells build
+  in about 17 ms each (NoiseTerrain: about 12).
+- `tree_pop_test`: 0 pops, but its path crosses little forest here (only about 7 trees were
+  in range), so it proves little. Move its path into forest if you need it.
+- Screenshots in Forward+ (start, uphill, side, high, low, clouds, far_down at 40 km and
+  6.8 km down, pool): ledges, rises, pools, forest and rock all show, and the clouds follow the
+  slope down.
+- **Found and fixed:**
+  - The pool discs were wound the wrong way round, so they were culled from above.
+  - Forward+ with MSAA gave the cloud composite an empty depth texture, so clouds drew over
+    near meshes. `cloud_depth_test` passes with MSAA off and fails with it on. The project now
+    uses FXAA, and the renderer warns.
+  - Compatibility was fine in either case.
+- WebSDFCloud's own demo runs on 4.5.1 Compatibility (it was built on 4.8).
+
+## Known, not done
+
+- The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run
+  `tools/cloud_depth_test.gd` with MSAA on to see.
+- Tree cards look paler than the models (as in NoiseTerrain since the card bake).
+- Pools are flat discs: no streams or overflow between pools.
+- The clouds follow the smooth slope, not the ledges or rises: those move the ground by up
+  to about ±200 m relative to the cloud layers.
+- No standin_test or tree_coverage tool was copied over from NoiseTerrain (not needed so far).
+
+## Ideas raised, not started
+
+- Streams or waterfalls down the ledge drops.
+- The owner's own tree scenes near the player (as planned for FloatingIslands).

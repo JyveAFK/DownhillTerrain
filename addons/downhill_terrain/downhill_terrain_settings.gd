@@ -1,0 +1,500 @@
+class_name DownhillTerrainSettings
+extends Resource
+## The recipe for the endless downhill terrain. Every height comes from world coordinates and
+## the seed, so any spot can be worked out on its own, in any order, on any thread.
+##
+## height = slope + ledges + rises + hills, then pools are cut in, then cell overrides.
+##  1. Slope: a steady fall along the downhill direction (tilt_degrees). The heights are pushed
+##     down, not rotated, so hills still point straight up and trees stay upright, and hills
+##     come out lopsided: gentle on the uphill side, steep on the downhill side.
+##     Wander swings the downhill direction slowly from place to place.
+##  2. Ledges: in some regions the fall comes in steps: gently tilted shelves and steep drops.
+##  3. Rises: here and there the ground climbs against the slope, then drops away steeply.
+##  4. Hills: biome noise says how hilly; detail and ridged noise make the hills.
+##  5. Pools: small water on shelves level enough to hold it.
+##
+## "Above the slope" heights (relief) are what the ground looks like with the tilt taken out;
+## the slope itself carries on forever.
+
+@export var seed: int = 1
+## Size in metres of the biggest (most distant) terrain cell. Cell overrides use this size too.
+@export var cell_size: float = 4096.0
+
+@export_group("Slope")
+## How steep the overall downhill trend is, in degrees. 3-15 reads as "always downhill" while
+## keeping proper hills; above about 25 the hills need to be much taller to stick up at all.
+@export_range(0.0, 35.0, 0.1) var tilt_degrees: float = 10.0
+## Which way is downhill, in degrees: 0 = towards -Z (Godot's forward), 90 = towards +X.
+@export_range(-180.0, 180.0, 0.1) var downhill_heading: float = 0.0
+## How far the downhill direction swings from place to place, in degrees (0 = always straight).
+## Following the fall line, your path curves like a huge winding valley, but still always goes down.
+@export_range(0.0, 40.0, 0.1) var wander_degrees: float = 0.0
+## Metres over which the downhill direction swings one way and back.
+@export var wander_scale: float = 9000.0
+
+@export_group("Ledges")
+## How strongly the fall is broken into shelves and drops (0 = a smooth slope everywhere).
+@export_range(0.0, 1.0) var ledge_strength: float = 0.8
+## Metres between one drop and the next, measured downhill.
+@export var ledge_spacing: float = 700.0
+## Share of each step taken by the drop; the rest is shelf. Smaller = steeper, shorter drops.
+@export_range(0.05, 0.6) var ledge_drop_share: float = 0.18
+## Share of the fall that happens along the shelf (0 = flat shelves, 1 = no ledges).
+@export_range(0.0, 0.9) var ledge_shelf_fall: float = 0.25
+## Metres the ledge lines wander back and forth, so drops are not straight lines.
+@export var ledge_wobble: float = 260.0
+## Metres across the regions with ledges and the regions with a smooth slope.
+@export var ledge_region_scale: float = 9000.0
+
+@export_group("Rises")
+## How common the rises are (ground climbing against the slope, then dropping away). 0 = none.
+@export_range(0.0, 1.0) var rise_amount: float = 0.18
+## Metres across one area of rises.
+@export var rise_area_scale: float = 3200.0
+## Metres from the bottom of a rise to its drop, measured downhill.
+@export var rise_length: float = 900.0
+## How high the rise lifts the ground above the slope, at its edge, in metres.
+@export var rise_height: float = 190.0
+## Share of each rise taken by the drop on the far side. Smaller = steeper drop.
+@export_range(0.05, 0.5) var rise_drop_share: float = 0.14
+
+@export_group("Hills")
+## Metres across one hilly or flat region.
+@export var biome_scale: float = 14000.0
+## Biome noise (0 to 1) -> how hilly the ground is there (0 smooth, 1 full hills).
+@export var roughness_curve: Curve
+## Metres across one hill.
+@export var detail_scale: float = 2200.0
+## Height in metres the hills can reach where roughness is 1.
+@export var detail_height: float = 420.0
+@export_range(1, 8) var detail_octaves: int = 6
+## 0 = rolling hills, 1 = sharp ridges.
+@export_range(0.0, 1.0) var ridge_amount: float = 0.6
+
+@export_group("Pools")
+@export var pools: bool = true
+## One possible pool per square of this many metres.
+@export var pool_spacing: float = 380.0
+## Share of squares that try for a pool (most fail: only level enough shelves keep one).
+@export_range(0.0, 1.0) var pool_chance: float = 0.55
+@export var pool_radius_min: float = 12.0
+@export var pool_radius_max: float = 40.0
+## Depth of the water in the middle, in metres.
+@export var pool_depth: float = 3.0
+## The ground around a pool may rise or fall by at most this many metres; steeper spots get no pool.
+@export var pool_max_tilt: float = 5.0
+
+@export_group("Ground")
+## Metres across one wet or dry region. Wet ground grows forest, dry ground is plain grass.
+@export var moisture_scale: float = 9000.0
+## Share of the land with forest (0 none, 1 most of it).
+@export_range(0.0, 1.0) var forest_amount: float = 0.45
+## Metres across one patch of bare rock (rock also shows on anything steep).
+@export var rock_patch_scale: float = 1600.0
+## Share of the land with rock patches.
+@export_range(0.0, 1.0) var rock_patch_amount: float = 0.2
+## How much steeper than the slope the ground has to be before it turns to rock, in degrees.
+@export var rock_steepness: float = 18.0
+## Height in metres of the rough, broken ground on rock patches.
+@export var rock_patch_relief: float = 6.0
+
+@export_group("Cell overrides")
+@export var overrides: Array[DownhillTerrainCellOverride] = []
+
+const _LUT := 256
+const _WANDER_WAVES := 3
+
+var _biome := FastNoiseLite.new()
+var _detail := FastNoiseLite.new()
+var _ridge := FastNoiseLite.new()
+var _moist := FastNoiseLite.new()
+var _ledge_region := FastNoiseLite.new()
+var _ledge_wobble := FastNoiseLite.new()
+var _rise_area := FastNoiseLite.new()
+var _rise_wobble := FastNoiseLite.new()
+var _rock := FastNoiseLite.new()
+var _rock_bumps := FastNoiseLite.new()
+var _rough_lut := PackedFloat32Array()
+var _cells := {} # Vector2i -> [PackedFloat32Array, width, height, DownhillTerrainCellOverride]
+var _prepared := false
+var _slope := 0.0 # tan(tilt): metres down per metre along.
+var _dir := Vector2(0.0, -1.0) # Downhill direction in (x, z).
+# Wander waves: each is Vector4(kx, kz, phase, amplitude), u += amplitude * sin(kx x + kz z + phase).
+var _waves: Array[Vector4] = []
+var _pool_cache := {} # Vector2i -> pool info (see _pool_info)
+var _pool_mutex := Mutex.new()
+
+
+## Fills in any missing curves with sensible defaults.
+func ensure_defaults() -> void:
+	if roughness_curve == null:
+		roughness_curve = _curve([[0.0, 0.08], [0.35, 0.15], [0.55, 0.45], [0.75, 0.8], [1.0, 1.0]], 0.0, 1.0)
+
+
+static func _curve(points: Array, low: float, high: float) -> Curve:
+	var c := Curve.new()
+	c.min_value = low
+	c.max_value = high
+	for p in points:
+		c.add_point(Vector2(p[0], p[1]))
+	return c
+
+
+## Call once on the main thread before any height queries. Bakes the curves and height maps
+## into plain arrays so worker threads can read them safely. Await it: noise textures may
+## still be generating.
+func prepare() -> void:
+	ensure_defaults()
+	_setup(_biome, 0, 1.0 / biome_scale, 3, FastNoiseLite.FRACTAL_FBM)
+	_setup(_detail, 1, 1.0 / detail_scale, detail_octaves, FastNoiseLite.FRACTAL_FBM)
+	_setup(_ridge, 2, 1.0 / (detail_scale * 1.7), maxi(detail_octaves - 1, 1), FastNoiseLite.FRACTAL_RIDGED)
+	_setup(_moist, 5, 1.0 / moisture_scale, 3, FastNoiseLite.FRACTAL_FBM)
+	_setup(_ledge_region, 6, 1.0 / ledge_region_scale, 2, FastNoiseLite.FRACTAL_FBM)
+	_setup(_ledge_wobble, 7, 1.0 / maxf(ledge_spacing * 2.6, 1.0), 2, FastNoiseLite.FRACTAL_FBM)
+	_setup(_rise_area, 8, 1.0 / rise_area_scale, 2, FastNoiseLite.FRACTAL_FBM)
+	_setup(_rise_wobble, 9, 1.0 / maxf(rise_length * 2.2, 1.0), 2, FastNoiseLite.FRACTAL_FBM)
+	_setup(_rock, 10, 1.0 / rock_patch_scale, 3, FastNoiseLite.FRACTAL_FBM)
+	_setup(_rock_bumps, 11, 1.0 / 40.0, 3, FastNoiseLite.FRACTAL_RIDGED)
+	_rough_lut = _bake(roughness_curve)
+	_slope = tan(deg_to_rad(tilt_degrees))
+	var heading := deg_to_rad(downhill_heading)
+	_dir = Vector2(sin(heading), -cos(heading))
+	_make_waves()
+	_pool_cache.clear()
+	_cells.clear()
+	for o in overrides:
+		if o == null or o.height_map == null:
+			continue
+		var image := o.height_map.get_image()
+		if image == null: # A NoiseTexture2D that is still generating.
+			await o.height_map.changed
+			image = o.height_map.get_image()
+		if image == null:
+			push_warning("DownhillTerrain: override at %s has no readable image, skipped." % o.cell)
+			continue
+		if image.is_compressed():
+			image.decompress()
+		var w := image.get_width()
+		var h := image.get_height()
+		var data := PackedFloat32Array()
+		data.resize(w * h)
+		for y in h:
+			for x in w:
+				data[y * w + x] = image.get_pixel(x, y).r
+		_cells[o.cell] = [data, w, h, o]
+		print("[DownhillTerrain] override cell %s ready (%dx%d height map)" % [o.cell, w, h])
+	_prepared = true
+
+
+func _setup(n: FastNoiseLite, offset: int, frequency: float, octaves: int, fractal: int) -> void:
+	n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	n.seed = seed * 31 + offset * 1013
+	n.frequency = frequency
+	n.fractal_type = fractal
+	n.fractal_octaves = octaves
+
+
+func _bake(c: Curve) -> PackedFloat32Array:
+	var a := PackedFloat32Array()
+	a.resize(_LUT)
+	for i in _LUT:
+		a[i] = c.sample(float(i) / float(_LUT - 1))
+	return a
+
+
+static func _lut(a: PackedFloat32Array, t: float) -> float:
+	var f := clampf(t, 0.0, 1.0) * float(_LUT - 1)
+	var i := int(f)
+	if i >= _LUT - 1:
+		return a[_LUT - 1]
+	return lerpf(a[i], a[i + 1], f - float(i))
+
+
+## The wander: three slow sine waves added to the distance along the slope. Their directions
+## sit well across the slope, so mostly they turn the fall line rather than speed it up, and
+## their sizes are set so the direction swings by up to wander_degrees.
+## Plain sines (not noise) so the cloud shader can follow exactly the same slope.
+func _make_waves() -> void:
+	_waves.clear()
+	if wander_degrees <= 0.0:
+		return
+	var angles := [62.0, -71.0, 78.0]
+	var lengths := [1.0, 1.618, 2.618]
+	var weights := [0.5, 0.3, 0.2]
+	var across := 0.0
+	for i in _WANDER_WAVES:
+		across += weights[i] * absf(sin(deg_to_rad(angles[i])))
+	var turn := tan(deg_to_rad(wander_degrees))
+	for i in _WANDER_WAVES:
+		var a: float = deg_to_rad(angles[i])
+		var d := Vector2(_dir.x * cos(a) - _dir.y * sin(a), _dir.x * sin(a) + _dir.y * cos(a))
+		var k: float = TAU / (wander_scale * lengths[i])
+		var gradient: float = turn * weights[i] / across # Steepness of this wave's sine.
+		var phase := TAU * _hash01(seed, i, 77)
+		_waves.append(Vector4(d.x * k, d.y * k, phase, gradient / k))
+
+
+# ---------------------------------------------------------------- the slope
+
+## Metres travelled downhill from the origin (bent by the wander). The slope is -tan(tilt) x this.
+func along(x: float, z: float) -> float:
+	var u := x * _dir.x + z * _dir.y
+	for w in _waves:
+		u += w.w * sin(w.x * x + w.y * z + w.z)
+	return u
+
+
+## The smooth downhill trend at a point: where the ground would be with no ledges or hills.
+func trend(x: float, z: float) -> float:
+	return -_slope * along(x, z)
+
+
+## The downhill direction at a point, as a unit Vector2(x, z) (it varies with wander).
+func downhill_direction(x: float, z: float) -> Vector2:
+	var g := _dir
+	for w in _waves:
+		g += Vector2(w.x, w.y) * (w.w * cos(w.x * x + w.y * z + w.z))
+	return g.normalized()
+
+
+## tan(tilt): metres down per metre along the slope.
+func get_slope() -> float:
+	return _slope
+
+
+## The wander waves for shaders that need the same slope (Vector4(kx, kz, phase, amplitude)).
+func get_waves() -> Array[Vector4]:
+	return _waves
+
+
+# ---------------------------------------------------------------- heights
+
+## 0 = dry (grass), 1 = wet (forest). Safe on any thread after prepare().
+func moisture(x: float, z: float) -> float:
+	return clampf(_moist.get_noise_2d(x, z) * 0.9 + 0.5, 0.0, 1.0)
+
+
+## 0 to 1: bare rock patches (steep ground is rock as well; the cell builder adds that).
+func rock_patch(x: float, z: float) -> float:
+	if rock_patch_amount <= 0.0:
+		return 0.0
+	var r := _rock.get_noise_2d(x, z) * 0.9 + 0.5
+	var start := 1.0 - rock_patch_amount * 0.6
+	return smoothstep(start, start + 0.08, r)
+
+
+## Ground height in metres at a world position. Safe on any thread after prepare().
+func height(x: float, z: float) -> float:
+	var u := along(x, z)
+	var h := _ground(x, z, u)
+	if pools and pool_chance > 0.0:
+		var p := _pool_at(x, z)
+		if not p.is_empty():
+			h = _cut_pool(h, x, z, p)
+	return h
+
+
+## Height above the smooth slope (the ground with the tilt taken out).
+func relief(x: float, z: float) -> float:
+	return height(x, z) + _slope * along(x, z)
+
+
+## The water surface over a point, or -INF where there is no pool.
+func water_level(x: float, z: float) -> float:
+	if not pools or pool_chance <= 0.0:
+		return -INF
+	var p := _pool_at(x, z)
+	if p.is_empty():
+		return -INF
+	var dx: float = x - p.x
+	var dz: float = z - p.z
+	return p.level if dx * dx + dz * dz <= p.radius * p.radius else -INF
+
+
+## Pools whose middle is inside the square (x0, z0, size): Array of {x, z, radius, level}.
+func pools_in(x0: float, z0: float, size: float) -> Array:
+	var out := []
+	if not pools or pool_chance <= 0.0:
+		return out
+	var g := pool_spacing
+	for gz in range(floori(z0 / g), floori((z0 + size) / g) + 1):
+		for gx in range(floori(x0 / g), floori((x0 + size) / g) + 1):
+			var p := _pool_info(gx, gz)
+			if p.is_empty() or p.x < x0 or p.x >= x0 + size or p.z < z0 or p.z >= z0 + size:
+				continue
+			out.append(p)
+	return out
+
+
+func _ground(x: float, z: float, u: float) -> float:
+	var h := -_slope * u
+	# Ledges: the fall comes in steps. f runs 0 to 1 across one step; along the shelf the
+	# ground falls ledge_shelf_fall of the step, then the rest in the drop (eased at both ends).
+	# Only the difference from the smooth slope is added, so the average fall is unchanged.
+	if ledge_strength > 0.0 and ledge_spacing > 0.0:
+		var region := smoothstep(0.35, 0.6, _ledge_region.get_noise_2d(x, z) * 0.9 + 0.5) * ledge_strength
+		if region > 0.0:
+			var t := (u + _ledge_wobble.get_noise_2d(x, z) * ledge_wobble) / ledge_spacing
+			var f := t - floorf(t)
+			var drop := 1.0 - ledge_drop_share
+			var s := clampf((f - drop) / ledge_drop_share, 0.0, 1.0)
+			var g := ledge_shelf_fall * f + (1.0 - ledge_shelf_fall) * s * s * s * (s * (s * 6.0 - 15.0) + 10.0)
+			h -= region * _slope * ledge_spacing * (g - f)
+	# Rises: inside rise areas, the ground climbs slowly against the slope, then drops steeply.
+	if rise_amount > 0.0 and rise_length > 0.0:
+		var area := _rise_area.get_noise_2d(x, z) * 0.9 + 0.5
+		var start := 1.0 - rise_amount * 0.5
+		var strength := smoothstep(start, start + 0.12, area)
+		if strength > 0.0:
+			var t := (u + _rise_wobble.get_noise_2d(x, z) * rise_length * 0.35) / rise_length
+			var f := t - floorf(t)
+			var climb := 1.0 - rise_drop_share
+			var lift: float
+			if f < climb:
+				var c := f / climb
+				lift = c * c * (3.0 - 2.0 * c) * 0.35 + c * 0.65 # Climbs most of the way, steadily.
+			else:
+				var d := (f - climb) / rise_drop_share
+				lift = 1.0 - d * d * (3.0 - 2.0 * d)
+			h += strength * rise_height * lift
+	# Hills.
+	var b := _biome.get_noise_2d(x, z) * 0.9 + 0.5
+	var rough := _lut(_rough_lut, b)
+	var d := _detail.get_noise_2d(x, z)
+	var r := _ridge.get_noise_2d(x, z) * 0.5 + 0.5
+	var hills := rough * detail_height * (d * 0.5 + ridge_amount * (r * r - 0.3)) + d * 10.0
+	# Rock patches: rough, broken ground.
+	if rock_patch_relief > 0.0:
+		var patch := rock_patch(x, z)
+		if patch > 0.0:
+			hills += patch * rock_patch_relief * (_rock_bumps.get_noise_2d(x, z) * 0.5 + 0.5)
+	if not _cells.is_empty():
+		hills = _override(x, z, hills)
+	return h + hills
+
+
+func _override(x: float, z: float, hills: float) -> float:
+	var cx := floori(x / cell_size)
+	var cz := floori(z / cell_size)
+	var entry = _cells.get(Vector2i(cx, cz))
+	if entry == null:
+		return hills
+	var o: DownhillTerrainCellOverride = entry[3]
+	var u := x / cell_size - float(cx)
+	var v := z / cell_size - float(cz)
+	var edge := minf(minf(u, 1.0 - u), minf(v, 1.0 - v)) / o.blend_margin
+	var weight := smoothstep(0.0, 1.0, edge)
+	var mapped := o.base_height + o.height_scale * _bilinear(entry[0], entry[1], entry[2], u, v)
+	if o.mode == DownhillTerrainCellOverride.Mode.ADD:
+		return hills + mapped * weight
+	return lerpf(hills, mapped, weight)
+
+
+# ---------------------------------------------------------------- pools
+#
+# One possible pool per pool_spacing square, its middle placed by hash so that the pool and
+# its blend ring stay inside that square (so any point only ever checks one pool). The ground
+# is sampled round the rim: the water sits just under the lowest point, and the pool is only
+# kept if the rim is level enough (pool_max_tilt), which in practice means shelves and flat
+# hollows. Inside, a bowl is cut below the water; just outside, higher ground is eased down
+# to the water so the uphill side has a bank, not a wall.
+
+func _pool_at(x: float, z: float) -> Dictionary:
+	var g := pool_spacing
+	var gx := floori(x / g)
+	var gz := floori(z / g)
+	if _hash01(gx, gz, 501) >= pool_chance:
+		return {}
+	var c := _pool_spot(gx, gz)
+	var dx := x - c.x
+	var dz := z - c.y
+	var reach := c.z * 1.8 + 6.0
+	if dx * dx + dz * dz > reach * reach:
+		return {}
+	return _pool_info(gx, gz)
+
+
+## Vector3(middle x, middle z, radius) of the possible pool in a square.
+func _pool_spot(gx: int, gz: int) -> Vector3:
+	var g := pool_spacing
+	var radius := lerpf(pool_radius_min, pool_radius_max, _hash01(gx, gz, 502))
+	radius = minf(radius, (g * 0.5 - 8.0) / 1.8)
+	var reach := radius * 1.8 + 6.0
+	var px := lerpf(reach, g - reach, _hash01(gx, gz, 503))
+	var pz := lerpf(reach, g - reach, _hash01(gx, gz, 504))
+	return Vector3(float(gx) * g + px, float(gz) * g + pz, radius)
+
+
+func _pool_info(gx: int, gz: int) -> Dictionary:
+	if _hash01(gx, gz, 501) >= pool_chance:
+		return {}
+	var key := Vector2i(gx, gz)
+	_pool_mutex.lock()
+	var cached = _pool_cache.get(key)
+	_pool_mutex.unlock()
+	if cached != null:
+		return cached
+	var c := _pool_spot(gx, gz)
+	var low := INF
+	var high := -INF
+	for i in 12:
+		var a := TAU * float(i) / 12.0
+		var sx := c.x + cos(a) * c.z
+		var sz := c.y + sin(a) * c.z
+		var h := _ground(sx, sz, along(sx, sz))
+		low = minf(low, h)
+		high = maxf(high, h)
+	var middle := _ground(c.x, c.y, along(c.x, c.y))
+	var info := {}
+	if high - low <= pool_max_tilt and middle > low - pool_depth * 2.5:
+		# The shore wobbles (two slow waves round the edge) and always stays inside radius, so
+		# the flat water disc ends under the bank, never in the open.
+		info = {"x": c.x, "z": c.y, "radius": c.z, "level": low - 0.35,
+				"wave_a": TAU * _hash01(gx, gz, 505), "wave_b": TAU * _hash01(gx, gz, 506)}
+	_pool_mutex.lock()
+	if _pool_cache.size() > 20000:
+		_pool_cache.clear()
+	_pool_cache[key] = info
+	_pool_mutex.unlock()
+	return info
+
+
+func _cut_pool(h: float, x: float, z: float, p: Dictionary) -> float:
+	var dx: float = x - p.x
+	var dz: float = z - p.z
+	var d := sqrt(dx * dx + dz * dz)
+	var radius: float = p.radius
+	var level: float = p.level
+	var angle := atan2(dz, dx)
+	var shore := radius * 0.78 * (1.0 + 0.14 * sin(3.0 * angle + p.wave_a) + 0.08 * sin(5.0 * angle + p.wave_b))
+	if d < shore:
+		var k := d / shore
+		return minf(h, level - pool_depth * (1.0 - k * k) - 0.25)
+	# The bank: from just under the water at the shore, rising gently, then easing into the
+	# ground. Higher ground (the uphill side) is cut down to it; lower ground is left alone.
+	var bank := radius * 0.8 + 6.0
+	var t := clampf((d - shore) / bank, 0.0, 1.0)
+	t = t * t * (3.0 - 2.0 * t)
+	var beach := level - 0.25 + (d - shore) * 0.15
+	return minf(h, lerpf(beach, h, t))
+
+
+static func _hash01(x: int, y: int, salt: int) -> float:
+	var h := (x * 374761393 + y * 668265263 + salt * 1442695041) & 0xFFFFFFFF
+	h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+	h = h ^ (h >> 16)
+	return float(h & 0xFFFFFF) / 16777216.0
+
+
+static func _bilinear(data: PackedFloat32Array, w: int, h: int, u: float, v: float) -> float:
+	var fx := clampf(u, 0.0, 1.0) * float(w - 1)
+	var fy := clampf(v, 0.0, 1.0) * float(h - 1)
+	var x0 := int(fx)
+	var y0 := int(fy)
+	var x1 := mini(x0 + 1, w - 1)
+	var y1 := mini(y0 + 1, h - 1)
+	var tx := fx - float(x0)
+	var ty := fy - float(y0)
+	var top := lerpf(data[y0 * w + x0], data[y0 * w + x1], tx)
+	var bottom := lerpf(data[y1 * w + x0], data[y1 * w + x1], tx)
+	return lerpf(top, bottom, ty)

@@ -1,0 +1,18 @@
+; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="DownhillTerrain"
+config/description="Endless height-based terrain that always runs downhill: tilted noise terrain with ledges, rises, pools, trees and tilted volumetric clouds."
+run/main_scene="res://demo/demo.tscn"
+config/features=PackedStringArray("4.5", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+
+[rendering]
+
+anti_aliasing/quality/screen_space_aa=1

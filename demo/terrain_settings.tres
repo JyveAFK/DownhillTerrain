@@ -1,0 +1,32 @@
+[gd_resource type="Resource" script_class="DownhillTerrainSettings" load_steps=7 format=3]
+
+[ext_resource type="Script" path="res://addons/downhill_terrain/downhill_terrain_cell_override.gd" id="1_djyv6"]
+[ext_resource type="Script" path="res://addons/downhill_terrain/downhill_terrain_settings.gd" id="2_qms2q"]
+
+[sub_resource type="FastNoiseLite" id="FastNoiseLite_0lt3m"]
+noise_type = 2
+seed = 7
+frequency = 0.02
+cellular_return_type = 6
+
+[sub_resource type="NoiseTexture2D" id="NoiseTexture2D_7sygj"]
+width = 256
+height = 256
+noise = SubResource("FastNoiseLite_0lt3m")
+
+[sub_resource type="Resource" id="Resource_vyamd"]
+script = ExtResource("1_djyv6")
+cell = Vector2i(2, -3)
+height_map = SubResource("NoiseTexture2D_7sygj")
+base_height = 20.0
+height_scale = 500.0
+blend_margin = 0.25
+
+[sub_resource type="Curve" id="Curve_7es7k"]
+_data = [Vector2(0, 0.08), 0.0, 0.0, 0, 0, Vector2(0.35, 0.15), 0.0, 0.0, 0, 0, Vector2(0.55, 0.45), 0.0, 0.0, 0, 0, Vector2(0.75, 0.8), 0.0, 0.0, 0, 0, Vector2(1, 1), 0.0, 0.0, 0, 0]
+point_count = 5
+
+[resource]
+script = ExtResource("2_qms2q")
+roughness_curve = SubResource("Curve_7es7k")
+overrides = Array[ExtResource("1_djyv6")]([SubResource("Resource_vyamd")])

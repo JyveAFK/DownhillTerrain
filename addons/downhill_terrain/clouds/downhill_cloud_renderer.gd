@@ -1,0 +1,611 @@
+class_name DownhillCloudRenderer
+extends Node
+## Web-safe volumetric clouds for the Compatibility renderer (WebGL 2), tilted to follow
+## DownhillTerrain's slope.
+##
+## A modified copy of WebCloudRenderer from WebSDFCloud (MIT, see LICENSE in this folder).
+## Changes: class names, paths, set_slope() so the cloud slab falls with the terrain, the
+## floating origin folds the slope in, and the CPU queries measure height above the slope.
+##
+## Add to a scene, point it at a Camera3D and a DownhillCloudData resource. It
+## creates two reduced-resolution SubViewports that take turns (one renders the
+## clouds this frame, the other holds last frame for temporal blending) and a
+## full-screen composite quad that draws the clouds into the 3D scene, hidden
+## or fogged by meshes using the rough cloud depth.
+##
+## If the data resource is not baked yet it bakes at runtime, spread across
+## frames, and reports progress through bake_progress / bolReady.
+##
+## For a loading screen: wait for clouds_settled (or check bolSettled). It fires
+## once the clouds have finished forming: baked, rendered for a few frames so
+## temporal blending has settled, and faded in. get_forming_progress() gives 0..1
+## for a progress bar, and skip_fade() finishes a fade at once when nobody can see it.
+
+## Emitted during a runtime bake: the stage name and its progress 0..1.
+signal bake_progress(strStage: String, fltProgress: float)
+## Emitted once the data is baked and the render nodes exist (clouds start drawing).
+signal ready_to_render
+## Emitted once, when the clouds have finished forming: baked, drawn for at least
+## intFadeDelayFrames frames and the startup fade-in complete. Check bolSettled
+## first if you connect late.
+signal clouds_settled
+## Emitted when a fade (fade_in, fade_out or the startup fade) reaches its target.
+signal fade_finished(fltOpacity: float)
+## Emitted after the floating origin moved: the scene was shifted by -vc3Shift.
+signal origin_shifted(vc3Shift: Vector3)
+
+enum Quality { LOW, MEDIUM, HIGH }
+
+## Camera to render clouds for. Leave empty to follow the viewport's active
+## camera (re-checked every frame, so switching cameras works).
+@export var nodCamera: Camera3D
+## Sun light: its direction, colour and light_energy drive the cloud lighting.
+## Leave empty to use the first DirectionalLight3D in the scene.
+@export var nodSun: DirectionalLight3D
+## Baked data. If empty or unbaked, a bake runs at startup.
+@export var resCloudData: DownhillCloudData
+## Where a runtime bake is saved when running from the editor (empty = don't save).
+@export var strBakeSavePath: String = "res://addons/downhill_terrain/clouds/baked/cloud_data.res"
+
+@export_group("Quality")
+## Ray march quality: steps per pixel (64 / 96 / 144) and shadow steps.
+@export var intQuality: Quality = Quality.MEDIUM:
+	set(value):
+		intQuality = value
+		_apply_quality()
+## Cloud pass resolution relative to the screen.
+@export_range(0.2, 1.0, 0.05) var fltResolutionScale: float = 0.75
+## Blend with last frame (reprojected) for smooth, low-noise clouds.
+@export var bolTemporal: bool = true
+## Store colour in half-float viewports (WebGL 2 needs EXT_color_buffer_half_float,
+## available on practically all desktop browsers). Off = 8-bit with scaled colour.
+@export var bolHdrStorage: bool = true
+
+@export_group("Fade")
+## Seconds to fade the clouds in once they are ready (0 = appear at once).
+@export_range(0.0, 30.0, 0.1) var fltFadeInSeconds: float = 2.5
+## Frames to wait before the fade starts, so temporal blending has settled
+## and the first visible frame is already smooth.
+@export_range(0, 30) var intFadeDelayFrames: int = 4
+
+@export_group("Depth")
+## Soft: meshes fog in as they sink into a cloud. Hard: cloud entry depth cuts.
+@export var bolSoftDepth: bool = true
+
+@export_group("Floating origin")
+## Recentre the scene automatically when the camera gets far from the origin:
+## top-level Node3D children of nodWorldRoot move back by the camera's
+## horizontal position and the clouds stay in step. Off = call shift_origin()
+## yourself if your game already has its own floating origin.
+@export var bolAutoFloatingOrigin: bool = false
+## Horizontal distance from the origin that triggers a shift (metres).
+@export var fltOriginShiftDistance: float = 5000.0
+## Whose Node3D children are moved. Empty = the current scene's root.
+@export var nodWorldRoot: Node
+
+@export_group("Cloud shadows")
+## Clouds shade the meshes below them (screen-space, in the composite pass).
+## The whole lit colour is darkened, so emissive surfaces dim too.
+@export var bolCloudShadows: bool = false
+## 0..1 how dark full cloud cover makes a mesh in sunlight.
+@export_range(0.0, 1.0) var fltShadowStrength: float = 0.6
+## How quickly cloud density turns into shadow (per metre of base density).
+@export_range(0.0, 0.02, 0.0001) var fltShadowDensity: float = 0.003
+## Samples per pixel toward the sun (more = smoother shadow edges, slower).
+@export_range(2, 16) var intShadowSteps: int = 6
+
+@export_group("Debug")
+## Off = fixed-step march with no empty-space skipping, to measure the SDF's benefit.
+@export var bolUseSdf: bool = true
+## Show the per-pixel step count instead of clouds (blue = few, yellow = many, red = hit the cap).
+@export var bolDebugSteps: bool = false
+
+@export_group("Look")
+## How quickly light is absorbed inside a cloud (higher = denser, darker cores).
+@export_range(0.0, 0.2, 0.001) var fltExtinction: float = 0.035
+## How much the detail noise eats into the base shape (higher = wispier clouds).
+@export_range(0.0, 1.0) var fltErosion: float = 0.6
+## Extra erosion at cloud edges, for ragged rims.
+@export_range(0.0, 1.0) var fltEdgeErosion: float = 0.35
+## Detail noise frequencies (1 / metres): billows and wisps.
+@export var fltDetailScaleLow: float = 0.0011
+@export var fltDetailScaleHigh: float = 0.0038
+## Brightness of direct sunlight on the clouds.
+@export var fltSunIntensity: float = 16.0
+## Brightness of sky (ambient) light on the clouds.
+@export var fltAmbientIntensity: float = 0.75
+## The sun's light_energy that counts as full daylight. A sun at half this
+## energy lights the clouds half as much (and the sky/ambient darken with it).
+@export var fltFullDaylightEnergy: float = 1.0
+## Ambient light left on the clouds when the sun is down or at zero energy
+## (moon and starlight), as a fraction of daytime ambient.
+@export_range(0.0, 1.0) var fltNightAmbient: float = 0.04
+## Furthest distance clouds are drawn, in metres.
+@export var fltMaxDistance: float = 45000.0
+## Distance over which far clouds fade toward the horizon colour, in metres.
+@export var fltFogDistance: float = 30000.0
+## Slow drift of the detail noise, metres per second.
+@export var vc3Wind: Vector3 = Vector3(6.0, 0.0, 2.0)
+## If set, the sky colours follow the same sun so clouds and sky agree.
+@export var resSkyMaterial: ProceduralSkyMaterial
+
+var bolReady: bool = false
+## True once clouds_settled has fired: the clouds look finished.
+var bolSettled: bool = false
+var strBakeStage: String = ""
+var fltBakeProgress: float = 0.0
+## Last frame's settings, for HUDs.
+var vc2iCloudSize: Vector2i = Vector2i.ZERO
+var intMaxSteps: int = 96
+
+var _nodViewportArray: Array[SubViewport] = []
+var _resMarchMaterialArray: Array[ShaderMaterial] = []
+var _nodComposite: MeshInstance3D
+var _resCompositeMaterial: ShaderMaterial
+var _intFrame: int = 0
+var _bolHistoryValid: bool = false
+var _matPrevViewProj: Projection = Projection.IDENTITY
+var _vc3PrevCamPos: Vector3 = Vector3.ZERO
+var _vc3DetailOffset: Vector3 = Vector3.ZERO
+var _nodLastCamera: Camera3D
+var _nodFoundSun: DirectionalLight3D
+## Current cloud opacity 0..1 (linear; eased when applied).
+var fltOpacity: float = 0.0
+## Total floating-origin shift so far: local position + vc3WorldOffset = the
+## absolute position in cloud space. Kept in GDScript doubles.
+var vc3WorldOffset: Vector3 = Vector3.ZERO
+var _fltDaylight: float = 1.0
+var _vc3SunDirCurrent: Vector3 = Vector3.UP
+var _fltFadeTarget: float = 1.0
+var _fltFadeSeconds: float = 2.5
+var _bolFading: bool = false
+var _bolSkipStartupFade: bool = false
+var _intLightSteps: int = 5
+# The terrain slope the cloud slab follows (see set_slope()).
+var _fltTiltSlope: float = 0.0
+var _vc2TiltDirection: Vector2 = Vector2(0.0, -1.0)
+var _vc4TiltWaveArray: Array[Vector4] = []
+var _fltStepBase: float = 70.0
+
+
+func _ready() -> void:
+	# Run after cameras and controllers have moved this frame.
+	process_priority = 1000
+	if resCloudData == null:
+		resCloudData = DownhillCloudData.new()
+	if not resCloudData.is_baked():
+		await _bake_at_runtime()
+	_build_nodes()
+	_apply_quality()
+	# Start invisible and fade in once the first few frames have rendered.
+	fltOpacity = 0.0 if fltFadeInSeconds > 0.0 else 1.0
+	fade_to(1.0, 0.0 if _bolSkipStartupFade else fltFadeInSeconds)
+	bolReady = true
+	if get_viewport().msaa_3d != Viewport.MSAA_DISABLED and RenderingServer.get_current_rendering_method() != "gl_compatibility":
+		# Seen in testing (Godot 4.5.1, Forward+): with MSAA on, the scene depth the composite
+		# reads is empty, so clouds draw over near meshes. FXAA or TAA work.
+		push_warning("DownhillClouds: MSAA is on under Forward+/Mobile; clouds may draw over meshes. Use FXAA or TAA instead (Project Settings > Rendering > Anti Aliasing).")
+	print("[DownhillClouds] Renderer ready: quality %s, scale %.2f, HDR storage %s" % [Quality.keys()[intQuality], fltResolutionScale, bolHdrStorage])
+	ready_to_render.emit()
+
+
+func _bake_at_runtime() -> void:
+	var resBaker := DownhillCloudBaker.new(get_tree(), 12)
+	resBaker.progress_changed.connect(_on_bake_progress)
+	await resBaker.bake(resCloudData)
+	if strBakeSavePath != "" and OS.has_feature("editor"):
+		var intError := ResourceSaver.save(resCloudData, strBakeSavePath, ResourceSaver.FLAG_COMPRESS)
+		print("[DownhillClouds] Saved bake to %s (error %d)" % [strBakeSavePath, intError])
+
+
+func _on_bake_progress(strStage: String, fltProgress: float) -> void:
+	strBakeStage = strStage
+	fltBakeProgress = fltProgress
+	bake_progress.emit(strStage, fltProgress)
+
+
+func _build_nodes() -> void:
+	var resMarchShader: Shader = load("res://addons/downhill_terrain/clouds/shaders/cloud_march.gdshader")
+	for intIndex in 2:
+		var nodViewport := SubViewport.new()
+		nodViewport.name = "CloudViewport%d" % intIndex
+		nodViewport.transparent_bg = true
+		nodViewport.use_hdr_2d = bolHdrStorage
+		nodViewport.disable_3d = true
+		nodViewport.render_target_clear_mode = SubViewport.CLEAR_MODE_NEVER
+		nodViewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		nodViewport.size = Vector2i(8, 8)
+		var nodRect := ColorRect.new()
+		nodRect.name = "MarchRect"
+		nodRect.set_anchors_preset(Control.PRESET_FULL_RECT)
+		var resMaterial := ShaderMaterial.new()
+		resMaterial.shader = resMarchShader
+		resMaterial.set_shader_parameter("texShape", resCloudData.get_shape_texture())
+		resMaterial.set_shader_parameter("texDetailLow", resCloudData.get_detail_low_texture())
+		resMaterial.set_shader_parameter("texDetailHigh", resCloudData.get_detail_high_texture())
+		nodRect.material = resMaterial
+		nodViewport.add_child(nodRect)
+		add_child(nodViewport)
+		_nodViewportArray.append(nodViewport)
+		_resMarchMaterialArray.append(resMaterial)
+	# Each viewport reads the other as history.
+	_resMarchMaterialArray[0].set_shader_parameter("texHistory", _nodViewportArray[1].get_texture())
+	_resMarchMaterialArray[1].set_shader_parameter("texHistory", _nodViewportArray[0].get_texture())
+
+	_resCompositeMaterial = ShaderMaterial.new()
+	_resCompositeMaterial.shader = load("res://addons/downhill_terrain/clouds/shaders/cloud_composite.gdshader")
+	_resCompositeMaterial.render_priority = Material.RENDER_PRIORITY_MAX
+	var resQuad := QuadMesh.new()
+	resQuad.size = Vector2(2.0, 2.0)
+	_nodComposite = MeshInstance3D.new()
+	_nodComposite.name = "CloudComposite"
+	_nodComposite.mesh = resQuad
+	_nodComposite.material_override = _resCompositeMaterial
+	_nodComposite.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_nodComposite.custom_aabb = AABB(Vector3(-1.0e6, -1.0e6, -1.0e6), Vector3(2.0e6, 2.0e6, 2.0e6))
+	_nodComposite.extra_cull_margin = 16384.0
+	add_child(_nodComposite)
+
+
+func _apply_quality() -> void:
+	match intQuality:
+		Quality.LOW:
+			intMaxSteps = 64
+			_intLightSteps = 3
+			_fltStepBase = 110.0
+		Quality.MEDIUM:
+			intMaxSteps = 96
+			_intLightSteps = 4
+			_fltStepBase = 80.0
+		Quality.HIGH:
+			intMaxSteps = 144
+			_intLightSteps = 6
+			_fltStepBase = 55.0
+	_bolHistoryValid = false
+
+
+## The camera the clouds are drawn for: nodCamera if set, otherwise the
+## viewport's current Camera3D.
+func get_render_camera() -> Camera3D:
+	if nodCamera != null and is_instance_valid(nodCamera):
+		return nodCamera
+	return get_viewport().get_camera_3d()
+
+
+## Fade the clouds in (to fully visible) over fltSeconds.
+func fade_in(fltSeconds: float = fltFadeInSeconds) -> void:
+	fade_to(1.0, fltSeconds)
+
+
+## Fade the clouds out (to invisible) over fltSeconds.
+func fade_out(fltSeconds: float = fltFadeInSeconds) -> void:
+	fade_to(0.0, fltSeconds)
+
+
+## Fade to any opacity 0..1 over fltSeconds (0 = jump).
+func fade_to(fltTarget: float, fltSeconds: float) -> void:
+	_fltFadeTarget = clampf(fltTarget, 0.0, 1.0)
+	_fltFadeSeconds = maxf(fltSeconds, 0.0)
+	_bolFading = true
+
+
+func _update_fade(fltDelta: float) -> void:
+	# Hold at the starting opacity until the clouds have rendered a few frames.
+	if not _bolFading or _intFrame < intFadeDelayFrames:
+		return
+	if _fltFadeSeconds <= 0.0:
+		fltOpacity = _fltFadeTarget
+	else:
+		fltOpacity = move_toward(fltOpacity, _fltFadeTarget, fltDelta / _fltFadeSeconds)
+	if is_equal_approx(fltOpacity, _fltFadeTarget):
+		fltOpacity = _fltFadeTarget
+		_bolFading = false
+		print("[DownhillClouds] Fade finished at opacity %.2f" % fltOpacity)
+		fade_finished.emit(fltOpacity)
+		if not bolSettled:
+			bolSettled = true
+			print("[DownhillClouds] Clouds settled after %d frames" % (_intFrame + 1))
+			clouds_settled.emit()
+
+
+## Finish the current fade at once (it still waits for intFadeDelayFrames, so
+## the first visible frame is smooth). For a loading screen covering the view:
+## the clouds are complete when it lifts instead of still fading in.
+func skip_fade() -> void:
+	if _bolFading:
+		_fltFadeSeconds = 0.0
+	if not bolReady:
+		# Called before the startup fade has begun: it will start finished.
+		_bolSkipStartupFade = true
+
+
+## How far the clouds are through forming, 0..1, for a progress bar: the bake
+## (if one runs) up to 0.8, then the startup frames and fade-in up to 1.
+func get_forming_progress() -> float:
+	if bolSettled:
+		return 1.0
+	if not bolReady:
+		return 0.8 * fltBakeProgress
+	var fltFrames := float(mini(_intFrame, intFadeDelayFrames)) / float(maxi(intFadeDelayFrames, 1))
+	return 0.8 + 0.1 * fltFrames + 0.1 * fltOpacity
+
+
+func reset_history() -> void:
+	_bolHistoryValid = false
+
+
+## Makes the cloud slab follow a downhill slope: fltSlope = tan(tilt) (metres down per metre),
+## vc2Direction = downhill direction (x, z), vc4WaveArray = the slope's wander waves as
+## Vector4(kx, kz, phase, metres along), all in world coordinates (before any origin shift).
+## DownhillTerrainAtmosphere calls this from the terrain settings. Cloud heights (cloud
+## bottom, top, layers) then mean height above the slope.
+func set_slope(fltSlope: float, vc2Direction: Vector2, vc4WaveArray: Array[Vector4]) -> void:
+	_fltTiltSlope = fltSlope
+	_vc2TiltDirection = vc2Direction.normalized()
+	_vc4TiltWaveArray = vc4WaveArray.duplicate()
+	_bolHistoryValid = false
+
+
+## Height of the slope's zero at the current origin: cloud-space height of a scene point is
+## cloud_y(point) + this (cloud_y in cloud_tilt.gdshaderinc). Worked out in doubles.
+func _get_tilt_base() -> float:
+	return vc3WorldOffset.y + _fltTiltSlope * (_vc2TiltDirection.x * vc3WorldOffset.x + _vc2TiltDirection.y * vc3WorldOffset.z)
+
+
+## The cloud-space offset of the scene origin (x, z: the floating origin; y: the tilt base).
+func _get_cloud_offset() -> Vector3:
+	return Vector3(vc3WorldOffset.x, _get_tilt_base(), vc3WorldOffset.z)
+
+
+## A scene position in cloud space: world x and z, height above the slope.
+func to_cloud_space(vc3ScenePos: Vector3) -> Vector3:
+	var vc3World := vc3ScenePos + vc3WorldOffset
+	var fltAlong := _vc2TiltDirection.x * vc3World.x + _vc2TiltDirection.y * vc3World.z
+	for vc4Wave in _vc4TiltWaveArray:
+		fltAlong += vc4Wave.w * sin(vc4Wave.x * vc3World.x + vc4Wave.y * vc3World.z + vc4Wave.z)
+	return Vector3(vc3World.x, vc3World.y + _fltTiltSlope * fltAlong, vc3World.z)
+
+
+func _process(fltDelta: float) -> void:
+	if not bolReady:
+		return
+	var nodActiveCamera := get_render_camera()
+	if nodActiveCamera == null:
+		return
+	if nodActiveCamera != _nodLastCamera:
+		# A different camera: last frame's clouds no longer line up.
+		print("[DownhillClouds] Rendering clouds for camera %s%s" % [nodActiveCamera.get_path(), "" if nodActiveCamera == nodCamera else " (active camera)"])
+		_nodLastCamera = nodActiveCamera
+		_bolHistoryValid = false
+	if bolAutoFloatingOrigin:
+		_auto_shift_origin(nodActiveCamera)
+
+	var dicView := _compute_view(nodActiveCamera)
+	var vc2iWanted: Vector2i = dicView["vc2iSize"]
+	if vc2iWanted != vc2iCloudSize:
+		vc2iCloudSize = vc2iWanted
+		for nodViewport in _nodViewportArray:
+			nodViewport.size = Vector2i(vc2iCloudSize.x * 2, vc2iCloudSize.y)
+		_bolHistoryValid = false
+
+	_vc3DetailOffset += vc3Wind * fltDelta
+	var intCurrent := _intFrame % 2
+	var nodViewport := _nodViewportArray[intCurrent]
+	var resMaterial := _resMarchMaterialArray[intCurrent]
+
+	var trnCam: Transform3D = dicView["trnHead"]
+	var matProjection: Projection = dicView["matProjection"]
+	var matViewProj := matProjection * Projection(trnCam.affine_inverse())
+
+	_set_volume_uniforms(resMaterial)
+	resMaterial.set_shader_parameter("vc3CamPos", trnCam.origin)
+	resMaterial.set_shader_parameter("matCamBasis", trnCam.basis.orthonormalized())
+	resMaterial.set_shader_parameter("matInvProjection", matProjection.inverse())
+	resMaterial.set_shader_parameter("matPrevViewProj", _matPrevViewProj)
+	resMaterial.set_shader_parameter("vc3PrevCamPos", _vc3PrevCamPos)
+	resMaterial.set_shader_parameter("intFrame", _intFrame)
+	resMaterial.set_shader_parameter("bolHistoryValid", bolTemporal and _bolHistoryValid)
+	resMaterial.set_shader_parameter("intMaxSteps", intMaxSteps)
+	resMaterial.set_shader_parameter("intLightSteps", _intLightSteps)
+	resMaterial.set_shader_parameter("fltStepBase", _fltStepBase)
+	resMaterial.set_shader_parameter("fltExtinction", fltExtinction)
+	resMaterial.set_shader_parameter("fltErosion", fltErosion)
+	resMaterial.set_shader_parameter("fltEdgeErosion", fltEdgeErosion)
+	resMaterial.set_shader_parameter("fltDetailScaleLow", fltDetailScaleLow)
+	resMaterial.set_shader_parameter("fltDetailScaleHigh", fltDetailScaleHigh)
+	var vc3CloudOffset := _get_cloud_offset()
+	resMaterial.set_shader_parameter("vc3DetailOffsetLow", _wrap_offset(vc3CloudOffset + _vc3DetailOffset, 1.0 / fltDetailScaleLow))
+	resMaterial.set_shader_parameter("vc3DetailOffsetHigh", _wrap_offset(vc3CloudOffset + _vc3DetailOffset * 2.0, 1.0 / fltDetailScaleHigh))
+	resMaterial.set_shader_parameter("fltMaxDistance", fltMaxDistance)
+	resMaterial.set_shader_parameter("fltFogDistance", fltFogDistance)
+	resMaterial.set_shader_parameter("fltColorEncode", 1.0 if bolHdrStorage else 0.25)
+	resMaterial.set_shader_parameter("bolUseSdf", bolUseSdf)
+	resMaterial.set_shader_parameter("bolDebugSteps", bolDebugSteps)
+	_apply_lighting(resMaterial)
+
+	nodViewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+	_resCompositeMaterial.set_shader_parameter("texCloud", nodViewport.get_texture())
+	_resCompositeMaterial.set_shader_parameter("fltColorDecode", 1.0 if bolHdrStorage else 4.0)
+	_resCompositeMaterial.set_shader_parameter("fltCameraFar", nodActiveCamera.far)
+	_resCompositeMaterial.set_shader_parameter("bolSoftDepth", bolSoftDepth)
+	_set_shadow_uniforms()
+	_set_composite_view_uniforms(dicView)
+	_update_fade(fltDelta)
+	# Smoothstep easing: starts and ends gently.
+	_resCompositeMaterial.set_shader_parameter("fltCloudOpacity", fltOpacity * fltOpacity * (3.0 - 2.0 * fltOpacity))
+
+	_matPrevViewProj = matViewProj
+	_vc3PrevCamPos = trnCam.origin
+	_bolHistoryValid = true
+	_intFrame += 1
+
+
+## The view the clouds are raymarched for this frame. Override for other
+## setups (the VR renderer uses one wide view covering both eyes).
+## Returns trnHead (Transform3D), matProjection (Projection), vc2iSize (cloud
+## image size, Vector2i).
+func _compute_view(nodActiveCamera: Camera3D) -> Dictionary:
+	var vc2Screen := get_viewport().get_visible_rect().size
+	return {
+		"trnHead": nodActiveCamera.global_transform,
+		"matProjection": nodActiveCamera.get_camera_projection(),
+		"vc2iSize": Vector2i(maxi(roundi(vc2Screen.x * fltResolutionScale), 16), maxi(roundi(vc2Screen.y * fltResolutionScale), 16)),
+	}
+
+
+## Extra composite uniforms that depend on the view (none for a flat camera).
+func _set_composite_view_uniforms(_dicView: Dictionary) -> void:
+	pass
+
+
+## Cloud volume placement, shared by the march and the shadow pass. Slab
+## heights become local; X/Z offset is wrapped to one tile so float32 stays
+## precise however far the world has been shifted.
+func _set_volume_uniforms(resMaterial: ShaderMaterial) -> void:
+	var fltBase := _get_tilt_base()
+	resMaterial.set_shader_parameter("fltTileSize", resCloudData.fltTileSize)
+	resMaterial.set_shader_parameter("fltCloudBottom", resCloudData.fltCloudBottom - fltBase)
+	resMaterial.set_shader_parameter("fltCloudTop", resCloudData.fltCloudTop - fltBase)
+	# The slope: its gradient, and the wander waves with the origin folded into their phases.
+	resMaterial.set_shader_parameter("vc2TiltGradient", _vc2TiltDirection * _fltTiltSlope)
+	var vc4WaveArray: Array[Vector4] = []
+	var fltWaveMax := 0.0
+	for intWave in 3:
+		if intWave < _vc4TiltWaveArray.size():
+			var vc4Wave := _vc4TiltWaveArray[intWave]
+			var fltPhase := fposmod(vc4Wave.x * vc3WorldOffset.x + vc4Wave.y * vc3WorldOffset.z + vc4Wave.z, TAU)
+			vc4WaveArray.append(Vector4(vc4Wave.x, vc4Wave.y, fltPhase, vc4Wave.w * _fltTiltSlope))
+			fltWaveMax += absf(vc4Wave.w * _fltTiltSlope)
+		else:
+			vc4WaveArray.append(Vector4.ZERO)
+	resMaterial.set_shader_parameter("vc4TiltWaveArray", vc4WaveArray)
+	resMaterial.set_shader_parameter("fltTiltWaveMax", fltWaveMax)
+	resMaterial.set_shader_parameter("vc2ShapeOffset", Vector2(fposmod(vc3WorldOffset.x, resCloudData.fltTileSize), fposmod(vc3WorldOffset.z, resCloudData.fltTileSize)))
+	resMaterial.set_shader_parameter("fltShapeSizeY", float(resCloudData.intSizeY))
+	resMaterial.set_shader_parameter("fltSdfRange", resCloudData.fltSdfRange)
+	resMaterial.set_shader_parameter("fltSdfMargin", resCloudData.get_sdf_margin())
+
+
+func _set_shadow_uniforms() -> void:
+	_resCompositeMaterial.set_shader_parameter("bolCloudShadows", bolCloudShadows)
+	if not bolCloudShadows:
+		return
+	_set_volume_uniforms(_resCompositeMaterial)
+	_resCompositeMaterial.set_shader_parameter("texShape", resCloudData.get_shape_texture())
+	_resCompositeMaterial.set_shader_parameter("vc3SunDir", _vc3SunDirCurrent)
+	# Shadows only matter while the sun is actually lighting the scene.
+	_resCompositeMaterial.set_shader_parameter("fltShadowStrength", fltShadowStrength * _fltDaylight)
+	_resCompositeMaterial.set_shader_parameter("fltShadowDensity", fltShadowDensity)
+	_resCompositeMaterial.set_shader_parameter("intShadowSteps", intShadowSteps)
+
+
+## Wraps each axis into 0..fltPeriod (noise and tile patterns repeat there).
+func _wrap_offset(vc3Offset: Vector3, fltPeriod: float) -> Vector3:
+	return Vector3(fposmod(vc3Offset.x, fltPeriod), fposmod(vc3Offset.y, fltPeriod), fposmod(vc3Offset.z, fltPeriod))
+
+
+# ---------------------------------------------------------------------------
+# Floating origin
+# ---------------------------------------------------------------------------
+
+## Tell the clouds the scene was moved by -vc3Shift (everything that was at P
+## is now at P - vc3Shift). Call this from your own floating-origin code right
+## after moving the scene; the clouds and the frame-to-frame blending stay
+## seamless. Not needed when bolAutoFloatingOrigin does the moving.
+func shift_origin(vc3Shift: Vector3) -> void:
+	vc3WorldOffset += vc3Shift
+	# Last frame's matrices expect old coordinates: old = new + shift.
+	_matPrevViewProj = _matPrevViewProj * Projection(Transform3D(Basis.IDENTITY, vc3Shift))
+	_vc3PrevCamPos -= vc3Shift
+	print("[DownhillClouds] Origin shifted by %s, total offset %s" % [vc3Shift, vc3WorldOffset])
+	origin_shifted.emit(vc3Shift)
+
+
+func _auto_shift_origin(nodActiveCamera: Camera3D) -> void:
+	var vc3Cam := nodActiveCamera.global_position
+	if Vector2(vc3Cam.x, vc3Cam.z).length() < fltOriginShiftDistance:
+		return
+	var vc3Shift := Vector3(vc3Cam.x, 0.0, vc3Cam.z)
+	var nodRoot := nodWorldRoot if nodWorldRoot != null else get_tree().current_scene
+	if nodRoot == null:
+		return
+	var intMoved := 0
+	for nodChild in nodRoot.get_children():
+		if nodChild is Node3D:
+			(nodChild as Node3D).global_position -= vc3Shift
+			intMoved += 1
+	print("[DownhillClouds] Auto floating origin: moved %d nodes" % intMoved)
+	shift_origin(vc3Shift)
+
+
+## Sun direction, brightness and sky colours from the sun light (or a default
+## high sun). Both the sun's height and its light_energy count: a sun that is
+## up but dimmed (a night scene, a moon) dims the clouds too.
+func _apply_lighting(resMaterial: ShaderMaterial) -> void:
+	var vc3SunDir := Vector3(0.4, 0.55, 0.3).normalized()
+	var colSun := Color(1.0, 0.97, 0.92)
+	var fltSunEnergy := fltFullDaylightEnergy
+	var nodLight := get_sun_light()
+	if nodLight != null:
+		vc3SunDir = nodLight.global_transform.basis.z.normalized()
+		colSun = nodLight.light_color
+		fltSunEnergy = nodLight.light_energy if nodLight.is_visible_in_tree() else 0.0
+	# 1 = full daylight; above 1 the sun gets brighter, colours stay at daylight.
+	var fltLight := maxf(fltSunEnergy / maxf(fltFullDaylightEnergy, 0.0001), 0.0)
+	var fltElevation := vc3SunDir.y
+	# Warmer, dimmer sun near the horizon; fades out below it.
+	var fltDay := smoothstep(-0.12, 0.1, fltElevation)
+	# How "daytime" the scene looks: sun height and sun energy together.
+	var fltDaylight := fltDay * minf(fltLight, 1.0)
+	var colWarm := Color(1.0, 0.55, 0.3).lerp(Color(1.0, 0.96, 0.9), smoothstep(0.0, 0.45, fltElevation))
+	var vc3Sun := Vector3(colSun.r * colWarm.r, colSun.g * colWarm.g, colSun.b * colWarm.b) * fltSunIntensity * fltDay * fltLight
+	var colSkyTop := Color(0.36, 0.55, 0.95).lerp(Color(0.12, 0.16, 0.3), 1.0 - fltDaylight)
+	var colHorizon := Color(0.72, 0.8, 0.92).lerp(Color(1.0, 0.62, 0.42), (1.0 - smoothstep(0.05, 0.35, fltElevation)) * fltDaylight)
+	colHorizon = colHorizon.lerp(Color(0.1, 0.12, 0.2), 1.0 - fltDaylight)
+	var colAmbientBottom := colHorizon.lerp(Color(0.22, 0.24, 0.3), 0.6)
+	# Ambient never drops to zero: fltNightAmbient is the moon/starlight floor.
+	var fltAmbient := fltAmbientIntensity * lerpf(fltNightAmbient, 1.0, fltDaylight)
+	_vc3SunDirCurrent = vc3SunDir
+	_fltDaylight = fltDaylight
+	resMaterial.set_shader_parameter("vc3SunDir", vc3SunDir)
+	resMaterial.set_shader_parameter("vc3SunColor", vc3Sun)
+	resMaterial.set_shader_parameter("vc3AmbientTop", Vector3(colSkyTop.r, colSkyTop.g, colSkyTop.b) * fltAmbient)
+	resMaterial.set_shader_parameter("vc3AmbientBottom", Vector3(colAmbientBottom.r, colAmbientBottom.g, colAmbientBottom.b) * fltAmbient)
+	# Far clouds fade toward this colour, so it must darken at night too.
+	resMaterial.set_shader_parameter("vc3HorizonColor", Vector3(colHorizon.r, colHorizon.g, colHorizon.b) * lerpf(fltNightAmbient, 1.0, fltDaylight))
+	if resSkyMaterial != null:
+		resSkyMaterial.sky_top_color = colSkyTop
+		resSkyMaterial.sky_horizon_color = colHorizon
+		resSkyMaterial.ground_horizon_color = colHorizon
+		resSkyMaterial.ground_bottom_color = colSkyTop.lerp(colHorizon, 0.5).darkened(0.35)
+
+
+## The light that drives cloud lighting: nodSun if set, otherwise the first
+## DirectionalLight3D found in the scene (cached; re-searched if it goes away).
+func get_sun_light() -> DirectionalLight3D:
+	if nodSun != null and is_instance_valid(nodSun):
+		return nodSun
+	if _nodFoundSun == null or not is_instance_valid(_nodFoundSun) or not _nodFoundSun.is_inside_tree():
+		_nodFoundSun = null
+		var nodRoot := get_tree().current_scene if get_tree().current_scene else get_tree().root
+		var nodLightArray := nodRoot.find_children("*", "DirectionalLight3D", true, false)
+		if nodLightArray.size() > 0:
+			_nodFoundSun = nodLightArray[0] as DirectionalLight3D
+			print("[DownhillClouds] Using %s as the sun (no sun assigned)" % _nodFoundSun.get_path())
+	return _nodFoundSun
+
+
+# ---------------------------------------------------------------------------
+# Gameplay queries (CPU, base shape; cheap enough to call every frame).
+# ---------------------------------------------------------------------------
+
+## Signed distance in metres to the nearest cloud (negative inside).
+## vc3WorldPos is a scene position; the floating-origin offset and the slope are taken care of.
+func get_cloud_distance(vc3WorldPos: Vector3) -> float:
+	return resCloudData.get_signed_distance(to_cloud_space(vc3WorldPos)) if resCloudData else 1.0e9
+
+
+## Base cloud density 0..1 at a scene position.
+func get_cloud_density(vc3WorldPos: Vector3) -> float:
+	return resCloudData.get_density(to_cloud_space(vc3WorldPos)) if resCloudData else 0.0
