@@ -165,6 +165,10 @@ var _intLightSteps: int = 5
 var _fltTiltSlope: float = 0.0
 var _vc2TiltDirection: Vector2 = Vector2(0.0, -1.0)
 var _vc4TiltWaveArray: Array[Vector4] = []
+## On a slope, keep each cloud level: the whole cloud drops by the slope at its own middle, and
+## the steps down happen in the gaps between clouds. Off = the volume is sheared along the
+## slope, so cloud bases tilt with the ground. Needs a bake with the cloud centre map.
+@export var bolLevelClouds: bool = true
 var _fltStepBase: float = 70.0
 
 
@@ -357,12 +361,17 @@ func _get_cloud_offset() -> Vector3:
 	return Vector3(vc3WorldOffset.x, _get_tilt_base(), vc3WorldOffset.z)
 
 
-## A scene position in cloud space: world x and z, height above the slope.
+## A scene position in cloud space: world x and z, height above the slope (read at the middle
+## of the cloud the point belongs to, when bolLevelClouds is on, as the shader does).
 func to_cloud_space(vc3ScenePos: Vector3) -> Vector3:
 	var vc3World := vc3ScenePos + vc3WorldOffset
-	var fltAlong := _vc2TiltDirection.x * vc3World.x + _vc2TiltDirection.y * vc3World.z
+	var vc2C := Vector2(vc3World.x, vc3World.z)
+	if bolLevelClouds and resCloudData != null and resCloudData.has_centre_map() and _fltTiltSlope > 0.0:
+		var vc2Tile := Vector2(fposmod(vc3World.x, resCloudData.fltTileSize), fposmod(vc3World.z, resCloudData.fltTileSize))
+		vc2C += resCloudData.get_centre_offset(vc2Tile)
+	var fltAlong := _vc2TiltDirection.x * vc2C.x + _vc2TiltDirection.y * vc2C.y
 	for vc4Wave in _vc4TiltWaveArray:
-		fltAlong += vc4Wave.w * sin(vc4Wave.x * vc3World.x + vc4Wave.y * vc3World.z + vc4Wave.z)
+		fltAlong += vc4Wave.w * sin(vc4Wave.x * vc2C.x + vc4Wave.y * vc2C.y + vc4Wave.z)
 	return Vector3(vc3World.x, vc3World.y + _fltTiltSlope * fltAlong, vc3World.z)
 
 
@@ -479,6 +488,12 @@ func _set_volume_uniforms(resMaterial: ShaderMaterial) -> void:
 			fltWaveMax += absf(vc4Wave.w * _fltTiltSlope)
 		else:
 			vc4WaveArray.append(Vector4.ZERO)
+	var bolSteps := bolLevelClouds and resCloudData.has_centre_map() and _fltTiltSlope > 0.0
+	if bolSteps:
+		resMaterial.set_shader_parameter("texCloudCentre", resCloudData.get_centre_texture())
+		# Clouds sit up to this far above or below the smooth slope.
+		fltWaveMax += _fltTiltSlope * resCloudData.fltCentreReachMax
+	resMaterial.set_shader_parameter("fltCloudSteps", 1.0 if bolSteps else 0.0)
 	resMaterial.set_shader_parameter("vc4TiltWaveArray", vc4WaveArray)
 	resMaterial.set_shader_parameter("fltTiltWaveMax", fltWaveMax)
 	resMaterial.set_shader_parameter("vc2ShapeOffset", Vector2(fposmod(vc3WorldOffset.x, resCloudData.fltTileSize), fposmod(vc3WorldOffset.z, resCloudData.fltTileSize)))

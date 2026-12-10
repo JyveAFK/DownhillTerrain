@@ -39,7 +39,8 @@ func bake(resData: DownhillCloudData) -> void:
 	fltFieldArray.resize(intCount)
 	fltFieldArray.fill(0.0)
 
-	await _scatter_and_splat(resData, fltFieldArray)
+	var vc3CloudArray := await _scatter_and_splat(resData, fltFieldArray)
+	await _build_centre_map(resData, vc3CloudArray)
 	await _add_deck(resData, fltFieldArray)
 	await _build_sdf(resData, fltFieldArray)
 	await _build_detail_noise(resData)
@@ -55,7 +56,8 @@ func bake(resData: DownhillCloudData) -> void:
 # Stage 1: cloud blobs
 # ---------------------------------------------------------------------------
 
-func _scatter_and_splat(resData: DownhillCloudData, fltFieldArray: PackedFloat32Array) -> void:
+## Returns each cloud's middle and reach as Vector3(x, z, reach), for the centre map.
+func _scatter_and_splat(resData: DownhillCloudData, fltFieldArray: PackedFloat32Array) -> Array[Vector3]:
 	_set_progress("Scattering cloud points", 0.0, true)
 	var resRng := RandomNumberGenerator.new()
 	resRng.seed = resData.intSeed
@@ -75,7 +77,9 @@ func _scatter_and_splat(resData: DownhillCloudData, fltFieldArray: PackedFloat32
 	var intClusterCount := roundi(lerpf(25.0, 150.0, resData.fltCoverage))
 	var intSmallCount := roundi(lerpf(60.0, 320.0, resData.fltCoverage))
 	var intTowerCount := 0
+	var vc3CloudArray: Array[Vector3] = []
 	for intCluster in intClusterCount + intSmallCount:
+		var intFirstSphere := vc4SphereArray.size()
 		var bolSmall := intCluster >= intClusterCount
 		var vc2Pos := _pick_position(resData, resRng, imgCoverage)
 		var fltBaseY := _pick_layer(resData, resRng) + resRng.randf() * resData.fltCumulusBaseVariation
@@ -86,6 +90,7 @@ func _scatter_and_splat(resData: DownhillCloudData, fltFieldArray: PackedFloat32
 				var fltR := fltSmallRadius * resRng.randf_range(0.6, 1.0)
 				vc4SphereArray.append(Vector4(vc2Pos.x + vc2Offset.x, fltBaseY + fltR * 0.45, vc2Pos.y + vc2Offset.y, fltR))
 				fltBaseArray.append(fltBaseY)
+			vc3CloudArray.append(_cloud_reach(vc2Pos, vc4SphereArray, intFirstSphere))
 			continue
 		var fltRadius := resRng.randf_range(500.0, 1400.0)
 		# Main body, then lumps around and on top (cauliflower).
@@ -118,6 +123,7 @@ func _scatter_and_splat(resData: DownhillCloudData, fltFieldArray: PackedFloat32
 					vc4SphereArray.append(Vector4(vc3Top.x + cos(fltAngle) * fltSideDist, vc3Top.y + resRng.randf_range(-0.3, 0.3) * fltR, vc3Top.z + sin(fltAngle) * fltSideDist, fltSideR))
 					fltBaseArray.append(fltBaseY)
 				fltR *= resRng.randf_range(0.86, 0.97)
+		vc3CloudArray.append(_cloud_reach(vc2Pos, vc4SphereArray, intFirstSphere))
 	print("[DownhillClouds]   %d clusters (%d towers), %d small cumulus, %d spheres" % [intClusterCount, intTowerCount, intSmallCount, vc4SphereArray.size()])
 
 	_set_progress("Building base density", 0.0, true)
@@ -126,6 +132,80 @@ func _scatter_and_splat(resData: DownhillCloudData, fltFieldArray: PackedFloat32
 		if intSphere % 16 == 0:
 			_set_progress("Building base density", float(intSphere) / vc4SphereArray.size())
 			await _maybe_yield()
+	return vc3CloudArray
+
+
+## Vector3(middle x, middle z, reach): how far the cloud's spheres spread sideways.
+func _cloud_reach(vc2Pos: Vector2, vc4SphereArray: Array[Vector4], intFirst: int) -> Vector3:
+	var fltReach := 0.0
+	for intSphere in range(intFirst, vc4SphereArray.size()):
+		var vc4S := vc4SphereArray[intSphere]
+		fltReach = maxf(fltReach, Vector2(vc4S.x - vc2Pos.x, vc4S.z - vc2Pos.y).length() + vc4S.w)
+	return Vector3(vc2Pos.x, vc2Pos.y, fltReach)
+
+
+## The cloud centre map: for each texel, the offset to the middle of the cloud that covers it.
+## Where clouds overlap or in the gaps between them, the middles are blended by how deep inside
+## each cloud the spot is, so the offset changes smoothly in clear air and stays exact inside a
+## lone cloud (a level base). Clouds are bucketed so each texel only checks its neighbours.
+func _build_centre_map(resData: DownhillCloudData, vc3CloudArray: Array[Vector3]) -> void:
+	_set_progress("Building cloud centre map", 0.0, true)
+	var intSize := resData.intCentreSize
+	var fltTile := resData.fltTileSize
+	var fltTexel := fltTile / float(intSize)
+	var fltReachMax := 0.0
+	for vc3Cloud in vc3CloudArray:
+		fltReachMax = maxf(fltReachMax, vc3Cloud.z)
+	var intBuckets := maxi(floori(fltTile / maxf(fltReachMax, 1.0)), 1)
+	var fltBucket := fltTile / float(intBuckets)
+	var dicBucketArray := {}
+	for intCloud in vc3CloudArray.size():
+		var vc3Cloud := vc3CloudArray[intCloud]
+		var vc2iKey := Vector2i(posmod(floori(vc3Cloud.x / fltBucket), intBuckets), posmod(floori(vc3Cloud.y / fltBucket), intBuckets))
+		if not dicBucketArray.has(vc2iKey):
+			dicBucketArray[vc2iKey] = []
+		dicBucketArray[vc2iKey].append(intCloud)
+	var fltOffsetArray := PackedFloat32Array()
+	fltOffsetArray.resize(intSize * intSize * 2)
+	var fltLongest := 0.0
+	for intZ in intSize:
+		for intX in intSize:
+			var vc2P := Vector2((float(intX) + 0.5) * fltTexel, (float(intZ) + 0.5) * fltTexel)
+			var intBx := floori(vc2P.x / fltBucket)
+			var intBz := floori(vc2P.y / fltBucket)
+			var vc2Sum := Vector2.ZERO
+			var fltWeightSum := 0.0
+			for intDz in range(-1, 2):
+				for intDx in range(-1, 2):
+					var vc2iKey := Vector2i(posmod(intBx + intDx, intBuckets), posmod(intBz + intDz, intBuckets))
+					if not dicBucketArray.has(vc2iKey):
+						continue
+					for intCloud in dicBucketArray[vc2iKey]:
+						var vc3Cloud := vc3CloudArray[intCloud]
+						# Offset to the cloud's middle, by the shortest way round the tile.
+						var vc2D := Vector2(vc3Cloud.x - vc2P.x, vc3Cloud.y - vc2P.y)
+						vc2D.x -= roundf(vc2D.x / fltTile) * fltTile
+						vc2D.y -= roundf(vc2D.y / fltTile) * fltTile
+						var fltInside := 1.0 - vc2D.length() / (vc3Cloud.z * 1.1)
+						if fltInside <= 0.0:
+							continue
+						# Steep weighting: where clouds overlap, the deeper one wins quickly, so
+						# each cloud stays level and the blend is a narrow band.
+						var fltW := pow(fltInside, 12.0)
+						vc2Sum += vc2D * fltW
+						fltWeightSum += fltW
+			var vc2Offset := vc2Sum / fltWeightSum if fltWeightSum > 1.0e-20 else Vector2.ZERO
+			var intI := (intZ * intSize + intX) * 2
+			fltOffsetArray[intI] = vc2Offset.x
+			fltOffsetArray[intI + 1] = vc2Offset.y
+			fltLongest = maxf(fltLongest, vc2Offset.length())
+		if intZ % 8 == 0:
+			_set_progress("Building cloud centre map", float(intZ) / float(intSize))
+			await _maybe_yield()
+	resData.fltCentreOffsetArray = fltOffsetArray
+	resData.fltCentreReachMax = fltLongest
+	resData.resCentreTexture = null
+	print("[DownhillClouds]   cloud centre map %dx%d, %d clouds, longest offset %.0f m" % [intSize, intSize, vc3CloudArray.size(), fltLongest])
 
 
 ## A base height from the layers, weighted by their shares.

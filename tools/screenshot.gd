@@ -8,6 +8,7 @@ extends SceneTree
 ##   --pool                adds a shot of the nearest pool to the start
 ##   --tilt=N --wander=N   change the slope before starting
 ##   --noclouds            remove the clouds
+##   --sheared             clouds sheared along the slope instead of level
 
 var shots := [
 	["start", Vector3(0, 160, 0), Vector3(-14, 0, 0)],
@@ -36,6 +37,8 @@ func _run() -> void:
 			terrain.settings.tilt_degrees = float(a.trim_prefix("--tilt="))
 		if a.begins_with("--wander="):
 			terrain.settings.wander_degrees = float(a.trim_prefix("--wander="))
+	if args.has("--sheared"): # The old look: cloud bases tilt with the slope.
+		scene.get_node("Clouds").bolLevelClouds = false
 	if args.has("--noclouds"):
 		var clouds := scene.get_node("Clouds")
 		scene.remove_child(clouds)

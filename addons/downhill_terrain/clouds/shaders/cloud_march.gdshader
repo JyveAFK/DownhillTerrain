@@ -220,7 +220,9 @@ void fragment() {
 			float fltStep = fltStepBase * (1.0 + fltT * fltStepGrowth);
 			if (bolUseSdf && vc2S.x > fltSdfMargin) {
 				// Sphere trace through clear air.
-				fltT += max(vc2S.x - fltSdfMargin, fltStep);
+				// Stepped clouds shift by different amounts side by side, which can bend the
+				// distance field a little: skip a little less far to stay safe.
+				fltT += max((vc2S.x - fltSdfMargin) * mix(1.0, 0.75, fltCloudSteps), fltStep);
 				continue;
 			}
 			float fltDens = cloud_density(vc3P, vc2S.y, fltT, !bolDepthHalf);

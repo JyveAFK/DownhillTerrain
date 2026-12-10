@@ -92,6 +92,22 @@ side converted.
 - Detail noise offsets use (O.x, base, O.z), so the billows don't jump on a vertical shift.
 - The atmosphere node compares the terrain's origin with the clouds' offset when it first sets
   the slope, and shifts the clouds to match.
+- Level clouds (owner's request, 10 Dec: clouds tilted with the slope looked odd; each cloud
+  should have its own level base, stepping down the slope):
+  - The baker records each cloud's middle and reach, then builds `fltCentreOffsetArray`
+    (128 x 128, RG half floats in the texture). Each texel holds the offset to the middle of
+    its cloud. Clouds are weighted by pow(1 − distance / (1.1 × reach), 12), so the deeper
+    cloud wins quickly where clouds overlap. Spots far from any cloud get 0. Tiny weight sums
+    are guarded against (they produced a NaN).
+  - `cloud_y` reads the slope at `c = p.xz + offset` instead of at p. Inside a lone cloud c is
+    constant, so the whole cloud drops by one amount. The slab margin adds
+    s × `fltCentreReachMax`. Sphere-tracing skips are scaled by 0.75 when stepped, to allow
+    for the bent distance field. The CPU `to_cloud_space` does the same with
+    `get_centre_offset()`.
+  - `cloud_step_test`: inside clouds, 69% of points are level to within 0.5 m per 20 m sideways
+    (sheared: 0%). The rest are in the overlap bands between clouds. Renders across the slope
+    show level bases stepping down; sheared bases run parallel to the ground.
+  - The deck now defaults to 0: it would be torn at the steps.
 - Layers: `_pick_layer` in the baker picks a base from `fltLayerBaseArray`, weighted by
   `fltLayerShareArray`. Defaults: coverage 0.3, towers 0.04, deck 0.18.
 
@@ -143,7 +159,9 @@ side converted.
 - Tree cards look paler than the models (as in NoiseTerrain since the card bake).
 - Pools are flat discs: no streams or overflow between pools.
 - The clouds follow the smooth slope, not the ledges or rises: those move the ground by up
-  to about ±200 m relative to the cloud layers.
+  to about ±200 m relative to the cloud layers. With level clouds, each cloud also sits up to
+  about tan(tilt) × 2.3 km (≈ 400 m at 10°) above or below the slope at a given spot.
+- Two clouds that overlap get a narrow slanted band between their two levels.
 - No standin_test or tree_coverage tool was copied over from NoiseTerrain (not needed so far).
 
 ## Ideas raised, not started

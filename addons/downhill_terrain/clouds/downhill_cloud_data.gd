@@ -1,7 +1,8 @@
 class_name DownhillCloudData
 extends Resource
 ## Baked cloud volume for DownhillClouds (a modified copy of WebCloudData from WebSDFCloud,
-## MIT, see LICENSE). Heights are metres above the terrain's slope. Added: cloud layers.
+## MIT, see LICENSE). Heights are metres above the terrain's slope. Added: cloud layers, and
+## the cloud centre map (so each cloud keeps a level base on the slope).
 ##
 ## One periodic tile of cloud shape (tiles endlessly in X and Z) stored as a
 ## small 3D texture: R = signed distance to the nearest cloud (for empty-space
@@ -19,8 +20,9 @@ extends Resource
 @export_range(0.0, 1.0) var fltCoverage: float = 0.3
 ## 0..1 chance that a cumulus cluster grows into a tall tower.
 @export_range(0.0, 1.0) var fltTowerChance: float = 0.04
-## 0..1 amount of the thin mid-level deck ("between the layers").
-@export_range(0.0, 1.0) var fltDeckAmount: float = 0.18
+## 0..1 amount of the thin mid-level deck ("between the layers"). Off by default here: with
+## level (stepped) clouds the deck, which belongs to no single cloud, gets torn at the steps.
+@export_range(0.0, 1.0) var fltDeckAmount: float = 0.0
 ## Cumulus base height (metres above the slope), used when fltLayerBaseArray is empty.
 @export var fltCumulusBase: float = 1000.0
 ## Random variation of each cloud's base above its layer height (metres).
@@ -66,7 +68,20 @@ extends Resource
 ## L8 bytes for the high-frequency (wisp) noise.
 @export var intDetailHighByteArray: PackedByteArray
 
+@export_group("Cloud centres")
+## Texels along each side of the cloud centre map.
+@export var intCentreSize: int = 128
+## For each texel of the tile: the (x, z) offset in metres from that spot to the middle of the
+## cloud it belongs to (blended in the clear air between clouds; 0 far from any cloud).
+## The renderer drops each cloud by the slope at its middle, so every cloud keeps a level
+## base and the step down to the next cloud happens in the gaps.
+@export var fltCentreOffsetArray: PackedFloat32Array
+## Longest centre offset in the map (metres): how far the stepped clouds can sit from the
+## smooth slope, sideways.
+@export var fltCentreReachMax: float = 0.0
+
 var resShapeTexture: ImageTexture3D
+var resCentreTexture: ImageTexture
 var resDetailLowTexture: ImageTexture3D
 var resDetailHighTexture: ImageTexture3D
 
@@ -91,6 +106,44 @@ func get_shape_texture() -> ImageTexture3D:
 	if resShapeTexture == null:
 		resShapeTexture = _build_texture_3d(intShapeByteArray, intSizeX, intSizeY, intSizeZ, Image.FORMAT_RG8, 2)
 	return resShapeTexture
+
+
+## True if the bake included the cloud centre map (older bakes did not).
+func has_centre_map() -> bool:
+	return fltCentreOffsetArray.size() == intCentreSize * intCentreSize * 2
+
+
+## The cloud centre map as a texture: RG half floats (offsets in metres), wraps with the tile.
+func get_centre_texture() -> ImageTexture:
+	if resCentreTexture == null and has_centre_map():
+		var imgCentre := Image.create(intCentreSize, intCentreSize, false, Image.FORMAT_RGH)
+		for intZ in intCentreSize:
+			for intX in intCentreSize:
+				var intI := (intZ * intCentreSize + intX) * 2
+				imgCentre.set_pixel(intX, intZ, Color(fltCentreOffsetArray[intI], fltCentreOffsetArray[intI + 1], 0.0))
+		resCentreTexture = ImageTexture.create_from_image(imgCentre)
+	return resCentreTexture
+
+
+## The offset (x, z) to the middle of the cloud at a tile position (bilinear, wraps), as the
+## shader reads it.
+func get_centre_offset(vc2TilePos: Vector2) -> Vector2:
+	if not has_centre_map():
+		return Vector2.ZERO
+	var fltTexel := fltTileSize / float(intCentreSize)
+	var fltX := vc2TilePos.x / fltTexel - 0.5
+	var fltZ := vc2TilePos.y / fltTexel - 0.5
+	var intX0 := floori(fltX)
+	var intZ0 := floori(fltZ)
+	var fltTx := fltX - float(intX0)
+	var fltTz := fltZ - float(intZ0)
+	var vc2Sum := Vector2.ZERO
+	for intDz in 2:
+		for intDx in 2:
+			var intI := (posmod(intZ0 + intDz, intCentreSize) * intCentreSize + posmod(intX0 + intDx, intCentreSize)) * 2
+			var fltW := (fltTx if intDx == 1 else 1.0 - fltTx) * (fltTz if intDz == 1 else 1.0 - fltTz)
+			vc2Sum += Vector2(fltCentreOffsetArray[intI], fltCentreOffsetArray[intI + 1]) * fltW
+	return vc2Sum
 
 
 func get_detail_low_texture() -> ImageTexture3D:

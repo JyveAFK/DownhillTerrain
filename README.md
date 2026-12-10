@@ -93,10 +93,17 @@ Kept (hidden) cells have their collision switched off.
 The clouds are the WebSDFCloud renderer (SDF sphere tracing, half-resolution raymarch,
 temporal blending, depth-aware composite), with these changes:
 
-- **Tilted:** the cloud slab is measured as height above the terrain's slope
-  (`clouds/shaders/cloud_tilt.gdshaderinc`, including the wander waves), so the layers fall
-  with the ground and stay the same height above it however far you go. `set_slope()` on the
-  renderer takes the slope; `DownhillTerrainAtmosphere` calls it from the settings.
+- **Following the slope, each cloud level:** cloud heights are measured above the terrain's
+  slope, so the layers fall with the ground and stay the same height above it however far you
+  go. Each cloud drops by the slope at its own middle, so every cloud keeps a flat, level
+  base, and the step down to the next cloud happens in the clear air between them. The bake
+  stores a small "cloud centre" map for this: for each spot in the tile, the offset to the
+  middle of the cloud there. `bolLevelClouds` on the renderer (on by default); off = the
+  whole volume is sheared along the slope, so cloud bases tilt with the ground.
+  `set_slope()` takes the slope; `DownhillTerrainAtmosphere` calls it from the settings.
+  Where two clouds overlap they cannot both be level: the step between them is a narrow
+  band inside the overlap. The thin cloud deck is off by default for the same reason (it
+  belongs to no one cloud and would be torn at the steps).
 - **Floating origin:** the slope at the origin is folded into the slab heights and wave
   phases in double precision on the CPU, so the shader's numbers stay small.
 - **Scattered layers:** `DownhillCloudData.fltLayerBaseArray` (900, 2500, 4300 m above the
@@ -145,9 +152,10 @@ To try Compatibility on desktop: `godot --rendering-method gl_compatibility --pa
 - `tools/slide_test.gd`: drops blocks and balls and reports how far they slide
   (`-- --friction=0.2`).
 - `tools/cloud_depth_test.gd`: the clouds hide behind a near box (`-- --nomsaa` to compare).
+- `tools/cloud_step_test.gd`: how level the cloud bases are, level against sheared clouds.
 - `tools/tree_subset_test.gd` and `tools/tree_pop_test.gd`: tree consistency and popping.
 - `tools/screenshot.gd`: renders views (`--view=name:x:above:z:pitch:yaw`, `--pool`,
-  `--tilt=N`, `--wander=N`, `--noclouds`).
+  `--tilt=N`, `--wander=N`, `--noclouds`, `--sheared`).
 
 ## Not done yet
 
