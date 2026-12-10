@@ -55,7 +55,7 @@ func _run() -> void:
 			var col := Color(0.93, 0.95, 0.98)
 			if s.course_distance(wx, wz) < s.course_width * 0.5:
 				col = Color(0.7, 0.82, 0.98)
-			elif s.lift_distance(wx, wz) < s.course_lift_width * 0.5:
+			elif s.lift_distance(wx, wz) < s.course_lift_width * 0.5 or s.lift_clear(wx, wz):
 				col = Color(0.75, 0.6, 0.85)
 			elif s.course_clear(wx, wz):
 				col = Color(0.98, 0.9, 0.7)

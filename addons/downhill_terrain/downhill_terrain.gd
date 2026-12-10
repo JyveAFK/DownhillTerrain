@@ -312,7 +312,7 @@ func _tree_at(s: DownhillTerrainSettings, fx: int, fz: int, fine_size: float) ->
 		return Vector3.ZERO
 	if ht < s.water_level(wx, wz) + 0.5:
 		return Vector3.ZERO
-	if s.on_trail(wx, wz) or (s.course and s.course_clear(wx, wz)):
+	if s.keep_clear(wx, wz):
 		return Vector3.ZERO
 	return Vector3(wx, wz, tree_height * (0.7 + 0.6 * _hash(fx, fz, 15)))
 
@@ -957,6 +957,8 @@ func _build(key: Vector3i) -> void:
 				cover.x = maxf(cover.x, s.course_forest(wx, wz))
 				if s.course_clear(wx, wz):
 					cover.x = 0.0
+			if s.lifts and cover.x > 0.0 and s.lift_clear(wx, wz):
+				cover.x = 0.0
 			var v := j * vw + i
 			vertices[v] = Vector3(float(i) * step, h, float(j) * step)
 			normals[v] = normal
@@ -1074,7 +1076,7 @@ func _build(key: Vector3i) -> void:
 					continue
 				if ht < s.water_level(wx, wz) + 0.5: # Not in a pool.
 					continue
-				if s.on_trail(wx, wz) or (s.course and s.course_clear(wx, wz)): # Not on a trail or the piste.
+				if s.keep_clear(wx, wz): # Not on a trail or the piste.
 					continue
 				# Rank: the coarsest level that still holds this tree sets its range, so the
 				# distance thinning drops trees in the same order the coarse cells do.
@@ -1194,6 +1196,10 @@ func _make_materials() -> void:
 		terrain_material.shader = load(_SHADERS + ("terrain_snow.gdshader" if settings.snowy else "terrain.gdshader"))
 	terrain_material.set_shader_parameter("detail_noise", grey)
 	terrain_material.set_shader_parameter("detail_normal", bumps)
+	if settings.snowy:
+		terrain_material.set_shader_parameter("snow_roughness", settings.snow_roughness)
+		terrain_material.set_shader_parameter("snow_specular", settings.snow_shine)
+		terrain_material.set_shader_parameter("ice_roughness", settings.ice_roughness)
 	if pool_water and water_material == null:
 		water_material = ShaderMaterial.new()
 		water_material.shader = load(_SHADERS + "water.gdshader")

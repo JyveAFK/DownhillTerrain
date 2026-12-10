@@ -22,6 +22,10 @@ uniform vec3 ice_color : source_color = vec3(0.55, 0.7, 0.8);
 uniform vec3 ice_deep_color : source_color = vec3(0.2, 0.34, 0.46);
 // How much snow stays on rock where the rock faces up (0 = bare rock).
 uniform float rock_snow_cover : hint_range(0.0, 1.0) = 0.65;
+// Set from DownhillTerrainSettings' Snow group (snow_roughness, snow_shine, ice_roughness).
+uniform float snow_roughness : hint_range(0.0, 1.0) = 0.9;
+uniform float snow_specular : hint_range(0.0, 1.0) = 0.22;
+uniform float ice_roughness : hint_range(0.0, 1.0) = 0.22;
 uniform float sparkle_strength : hint_range(0.0, 2.0) = 0.3;
 
 varying vec3 world_pos;
@@ -79,8 +83,8 @@ void fragment() {
 	float glint = step(0.9985, hash12(floor(xz * 9.0))) * smoothstep(25.0, 3.0, dist) * (1.0 - rock_mix) * (1.0 - ice);
 
 	ALBEDO = colour;
-	ROUGHNESS = mix(mix(0.8, 0.95, rock_mix), 0.12, ice);
-	SPECULAR = mix(0.35, 0.7, ice);
+	ROUGHNESS = mix(mix(snow_roughness, 0.95, rock_mix), ice_roughness, ice);
+	SPECULAR = mix(snow_specular, 0.6, ice);
 	EMISSION = vec3(glint * sparkle_strength);
 	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
 }
