@@ -1,6 +1,6 @@
 extends SceneTree
 ## Quick headless check of the snowy option: frozen pools are flat ice, ice_amount agrees,
-## and get_trees_near finds trees in forest.
+## get_trees_near finds trees in forest, and no trees stand on the trails.
 ## Run: godot --headless --path . -s tools/snow_check.gd
 
 
@@ -37,4 +37,17 @@ func _run() -> void:
 			spots += 1
 			trees += near.size()
 	print("tree query: %d of 400 random spots have trees within 12 m (%d trees)" % [spots, trees])
+	# Trails: walk down one lane's paths and count trees in the way.
+	s.trails = true
+	await s.prepare()
+	var on := 0
+	var blocked := 0
+	for i in 4000:
+		var x := randf_range(-4000.0, 4000.0)
+		var z := randf_range(-4000.0, 4000.0)
+		if s.on_trail(x, z):
+			on += 1
+			if not terrain.get_trees_near(x - terrain.get_origin().x, z - terrain.get_origin().z, 0.5).is_empty():
+				blocked += 1
+	print("trails: %.1f%% of the ground is trail; trees standing on a trail spot: %d of %d" % [100.0 * on / 4000.0, blocked, on])
 	quit()
