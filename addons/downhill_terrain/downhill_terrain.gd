@@ -20,6 +20,10 @@ signal progress(done: int, total: int)
 @export var settings: DownhillTerrainSettings
 ## The node the terrain follows. Leave empty to follow the current camera.
 @export var target: Node3D
+## Start building as soon as the node is ready. Turn off when a game keeps the terrain in its
+## scene (so it can be set up in the inspector) but fills in the settings and target from code
+## first: it then starts when the game calls start().
+@export var start_on_ready: bool = true
 
 @export_group("Detail")
 ## How many big cells are drawn in each direction (view distance = this x cell_size).
@@ -178,6 +182,7 @@ var _origin_y := 0.0
 var _origin_z := 0.0
 var _last_select := Vector3(INF, INF, INF)
 var _started := false
+var _starting := false
 var _batch_total := 0
 var _batch_done := 0
 var _batch_start := 0
@@ -197,6 +202,16 @@ var _closing := false
 
 
 func _ready() -> void:
+	if start_on_ready:
+		start()
+
+
+## Prepares the settings, materials and trees, then starts streaming cells. Called by _ready
+## unless start_on_ready is off; call it once yourself then (await it if you need it done).
+func start() -> void:
+	if _starting:
+		return
+	_starting = true
 	if settings == null:
 		settings = DownhillTerrainSettings.new()
 	var light := profile == Profile.LIGHT or (profile == Profile.AUTO and OS.has_feature("web"))

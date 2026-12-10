@@ -97,7 +97,7 @@ Queries (on `DownhillTerrain`, scene coordinates): `get_height(x, z)`, `get_wate
 (-INF where there is no pool), `get_trend(x, z)` (the smooth slope with no ledges or hills),
 `get_downhill_direction(x, z)`, `get_ice(x, z)` (0 to 1, frozen pools on a snowy mountain),
 `get_trees_near(x, z, radius)` (the trees standing there, for bumping into them),
-`set_view_cells(n)` and `set_view_radius(m)` (change the view while running: small for a quick start), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
+`start_on_ready` (off: keep the node in your scene to set it up in the inspector, fill in `settings` and `target` from code, then call `start()`), `set_view_cells(n)` and `set_view_radius(m)` (change the view while running: small for a quick start), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
 `DownhillTerrainSettings` has the same in world coordinates, plus `relief(x, z)` (height above
 the slope) and `pools_in(x, z, size)`.
 
