@@ -80,10 +80,24 @@ Tick `snowy` in the settings' Snow group for a snowy mountain instead of grass:
 The snow look is `shaders/terrain_snow.gdshader` (picked when no `terrain_material` is set);
 the grass look is unchanged. Try it with `tools/screenshot.gd -- --snow`.
 
+## Trails through the forest (`trails`)
+
+Tick `trails` (Trails group, off by default) for tree-free trails that wind down the slope
+through the forest, so a skier, rider or walker always has a way through the woods. Every
+`trail_spacing` (300 m) across the slope there is a lane holding two paths. Each swings from
+side to side by `trail_swing` (50 m) over `trail_bend_length` (110 m), to its own beat
+(`trail_split`), so the two paths split apart and join again as they go down. `trail_width`
+(12 m) sets how wide the trees are kept apart, and `trail_wobble` stops the lanes being evenly
+spaced. The trails follow `along`, so they bend with the wander. The forest-floor tint is left
+off them, so they read as open ground. Out of the forest they change nothing.
+`trail_distance(x, z)` and `on_trail(x, z)` (settings, world coordinates) say where they run.
+`tools/trail_map.gd` draws a map of the trees and trails from above.
+
 Queries (on `DownhillTerrain`, scene coordinates): `get_height(x, z)`, `get_water_level(x, z)`
 (-INF where there is no pool), `get_trend(x, z)` (the smooth slope with no ledges or hills),
 `get_downhill_direction(x, z)`, `get_ice(x, z)` (0 to 1, frozen pools on a snowy mountain),
-`get_trees_near(x, z, radius)` (the trees standing there, for bumping into them), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
+`get_trees_near(x, z, radius)` (the trees standing there, for bumping into them),
+`set_view_cells(n)` (change the view distance while running: small for a quick start), `to_world()`, `to_scene()`, `get_origin()`, `is_ready()`.
 `DownhillTerrainSettings` has the same in world coordinates, plus `relief(x, z)` (height above
 the slope) and `pools_in(x, z, size)`.
 
@@ -182,7 +196,8 @@ To try Compatibility on desktop: `godot --rendering-method gl_compatibility --pa
 - `tools/cloud_depth_test.gd`: the clouds hide behind a near box (`-- --nomsaa` to compare).
 - `tools/cloud_step_test.gd`: how level the cloud bases are (level against sheared clouds),
   and how much cloud the step bands would remove.
-- `tools/snow_check.gd`: the snowy option headless: frozen pools are flat ice, and the tree query finds trees.
+- `tools/snow_check.gd`: the snowy option headless: frozen pools are flat ice, the tree query finds trees, and no trees stand on the trails.
+- `tools/trail_map.gd`: a map of the trees and trails from above (`-- --out=path.png --size=2400`).
 - `tools/tree_subset_test.gd` and `tools/tree_pop_test.gd`: tree consistency and popping.
 - `tools/screenshot.gd`: renders views (`--view=name:x:above:z:pitch:yaw`, `--pool`,
   `--tilt=N`, `--wander=N`, `--snow`, `--noclouds`, `--sheared`).

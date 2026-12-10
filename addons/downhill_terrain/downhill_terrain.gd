@@ -257,6 +257,8 @@ func _tree_at(s: DownhillTerrainSettings, fx: int, fz: int, fine_size: float) ->
 		return Vector3.ZERO
 	if ht < s.water_level(wx, wz) + 0.5:
 		return Vector3.ZERO
+	if s.on_trail(wx, wz):
+		return Vector3.ZERO
 	return Vector3(wx, wz, tree_height * (0.7 + 0.6 * _hash(fx, fz, 15)))
 
 
@@ -298,6 +300,13 @@ func get_origin() -> Vector3:
 
 
 ## True once set-up is done: heights, the slope and the origin can be queried.
+## Change how many of the biggest cells are drawn round the target (view_cells) while
+## running: the cells are picked again at once. Small for a quick start, then widen it.
+func set_view_cells(count: int) -> void:
+	view_cells = maxi(count, 1)
+	_last_select = Vector3(INF, INF, INF)
+
+
 func is_ready() -> bool:
 	return _started
 
@@ -869,6 +878,9 @@ func _build(key: Vector3i) -> void:
 			var wx := ox + float(i) * step
 			var moist := s.moisture(wx, wz)
 			var cover := ground_cover(s, moist, s.rock_patch(wx, wz), normal.y)
+			if s.trails and cover.x > 0.0:
+				# Open ground along the trails (no forest-floor or canopy tint there).
+				cover.x *= smoothstep(s.trail_width * 0.5, s.trail_width * 0.5 + 6.0, s.trail_distance(wx, wz))
 			var v := j * vw + i
 			vertices[v] = Vector3(float(i) * step, h, float(j) * step)
 			normals[v] = normal
@@ -982,6 +994,8 @@ func _build(key: Vector3i) -> void:
 				if cover <= 0.02 or _hash(fx, fz, 13) > pow(cover, 0.6):
 					continue
 				if ht < s.water_level(wx, wz) + 0.5: # Not in a pool.
+					continue
+				if s.on_trail(wx, wz): # Not on a trail.
 					continue
 				# Rank: the coarsest level that still holds this tree sets its range, so the
 				# distance thinning drops trees in the same order the coarse cells do.

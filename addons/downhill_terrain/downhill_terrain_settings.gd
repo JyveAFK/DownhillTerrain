@@ -110,6 +110,24 @@ extends Resource
 ## rock shows through the snow. Lower = more rock.
 @export var snow_rock_steepness: float = 24.0
 
+@export_group("Trails")
+## Trails through the forest: corridors with no trees that wind down the slope, so there is
+## always a way through the woods. Each lane (one per trail_spacing across the slope) holds
+## two paths that wind differently, so they split apart and join again as they go down.
+@export var trails: bool = false
+## Metres across the slope between lanes (one lane = two paths that split and join).
+@export var trail_spacing: float = 300.0
+## Width of a trail (metres, tree trunk to tree trunk).
+@export var trail_width: float = 12.0
+## How far a path swings from side to side (metres), and over how far down the slope.
+@export var trail_swing: float = 50.0
+@export var trail_bend_length: float = 110.0
+## 0 = each lane is one path; 1 = its second path winds quite differently, so the two split
+## apart and join again often.
+@export_range(0.0, 1.0) var trail_split: float = 0.7
+## Slow side to side wobble added to both paths (metres), so lanes aren't evenly spaced.
+@export var trail_wobble: float = 60.0
+
 @export_group("Cell overrides")
 @export var overrides: Array[DownhillTerrainCellOverride] = []
 
@@ -126,6 +144,7 @@ var _rise_area := FastNoiseLite.new()
 var _rise_wobble := FastNoiseLite.new()
 var _rock := FastNoiseLite.new()
 var _rock_bumps := FastNoiseLite.new()
+var _trail_wobble := FastNoiseLite.new()
 var _rough_lut := PackedFloat32Array()
 var _cells := {} # Vector2i -> [PackedFloat32Array, width, height, DownhillTerrainCellOverride]
 var _prepared := false
@@ -167,6 +186,7 @@ func prepare() -> void:
 	_setup(_rise_wobble, 9, 1.0 / maxf(rise_length * 2.2, 1.0), 2, FastNoiseLite.FRACTAL_FBM)
 	_setup(_rock, 10, 1.0 / rock_patch_scale, 3, FastNoiseLite.FRACTAL_FBM)
 	_setup(_rock_bumps, 11, 1.0 / 40.0, 3, FastNoiseLite.FRACTAL_RIDGED)
+	_setup(_trail_wobble, 12, 1.0 / maxf(trail_bend_length * 3.0, 1.0), 2, FastNoiseLite.FRACTAL_FBM)
 	_rough_lut = _bake(roughness_curve)
 	_slope = tan(deg_to_rad(tilt_degrees))
 	var heading := deg_to_rad(downhill_heading)
@@ -306,6 +326,35 @@ func height(x: float, z: float) -> float:
 			if is_frozen():
 				h = maxf(h, p.level) # Frozen: the bowl is filled with ice, flat at the water level.
 	return h
+
+
+## Metres from a world position to the middle of the nearest trail (INF with trails off).
+## Down the slope it follows `along`, so the trails bend with the wander. Safe on any thread
+## after prepare().
+func trail_distance(x: float, z: float) -> float:
+	if not trails or trail_spacing <= 0.0:
+		return INF
+	var u := along(x, z)
+	var v := x * -_dir.y + z * _dir.x + _trail_wobble.get_noise_2d(x, z) * trail_wobble # across the slope
+	var lane := floori(v / trail_spacing)
+	var best := INF
+	for k in range(lane - 1, lane + 2):
+		var mid := (float(k) + 0.5) * trail_spacing
+		var a := _hash01(k, 0, 701) * TAU
+		var b := _hash01(k, 0, 702) * TAU
+		var len_a := trail_bend_length * lerpf(0.8, 1.25, _hash01(k, 0, 703))
+		var len_b := trail_bend_length * lerpf(0.55, 0.9, _hash01(k, 0, 704))
+		var path_a := mid + trail_swing * sin(u / len_a + a)
+		# The second path: the same lane, winding to a different beat, so it crosses the first
+		# (a join) and swings away from it again (a split). With no split it is the first path.
+		var path_b := mid + trail_swing * lerpf(sin(u / len_a + a), sin(u / len_b + b), trail_split)
+		best = minf(best, minf(absf(v - path_a), absf(v - path_b)))
+	return best
+
+
+## True where a trail runs (no trees there).
+func on_trail(x: float, z: float) -> bool:
+	return trails and trail_distance(x, z) < trail_width * 0.5
 
 
 ## True when pools are frozen over (snowy, with freeze_pools on).

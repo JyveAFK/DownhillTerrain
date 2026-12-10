@@ -209,6 +209,22 @@ snow-laden trees, ice instead of pools), for the SnowTime snowboard game.
 - Checked: `screenshot.gd --snow` (start view): snow, snowy forest, ice patches and clouds
   render with no shader errors. It is slow on software rendering (about 3 minutes a view).
 
+## Trails through the forest (10 Dec 2026, for SnowTime)
+
+Owner's request: the trees blocked the snowboarder at any density; wanted trails looping
+through the trees, with occasional splits and joins, as a faster route.
+
+- `trail_distance`: across-slope coordinate v = position · (perpendicular to the downhill
+  heading) + low-frequency noise × `trail_wobble`; down-slope coordinate u = `along`. Lane k
+  is centred at (k + 0.5) × spacing. Path A = mid + swing · sin(u / len_a + a); path B =
+  mid + swing · lerp(sin(u / len_a + a), sin(u / len_b + b), split). Lengths and phases from
+  hashes of k. Checks lanes k - 1 to k + 1.
+- Trees are skipped on trails in both `_build` and `_tree_at` (keep in step). The forest cover
+  in the vertex colours fades to 0 within 6 m of a trail's edge.
+- `set_view_cells(n)`: SnowTime starts its title screen on a small view, then widens it.
+- Checked: `snow_check` (no trees on 331 sampled trail spots; trails about 8% of the ground),
+  `trail_map` (winding pairs of paths that split and join).
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run
