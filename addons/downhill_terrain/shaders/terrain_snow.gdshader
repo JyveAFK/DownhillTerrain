@@ -22,7 +22,7 @@ uniform vec3 ice_color : source_color = vec3(0.55, 0.7, 0.8);
 uniform vec3 ice_deep_color : source_color = vec3(0.2, 0.34, 0.46);
 // How much snow stays on rock where the rock faces up (0 = bare rock).
 uniform float rock_snow_cover : hint_range(0.0, 1.0) = 0.65;
-uniform float sparkle_strength : hint_range(0.0, 2.0) = 0.6;
+uniform float sparkle_strength : hint_range(0.0, 2.0) = 0.3;
 
 varying vec3 world_pos;
 varying vec3 world_normal;
@@ -76,7 +76,7 @@ void fragment() {
 	colour = mix(colour, ice_col, ice);
 
 	// A little glitter on the snow in the sun, close up.
-	float glint = step(0.997, hash12(floor(xz * 9.0))) * smoothstep(60.0, 5.0, dist) * (1.0 - rock_mix) * (1.0 - ice);
+	float glint = step(0.9985, hash12(floor(xz * 9.0))) * smoothstep(25.0, 3.0, dist) * (1.0 - rock_mix) * (1.0 - ice);
 
 	ALBEDO = colour;
 	ROUGHNESS = mix(mix(0.8, 0.95, rock_mix), 0.12, ice);
