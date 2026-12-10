@@ -108,6 +108,25 @@ side converted.
     (sheared: 0%). The rest are in the overlap bands between clouds. Renders across the slope
     show level bases stepping down; sheared bases run parallel to the ground.
   - The deck now defaults to 0: it would be torn at the steps.
+- Steep-slope streaks (owner's report, 10 Dec, 35°): in the bands where one cloud's level
+  hands over to the next, the drop changes by up to tan(tilt) × the distance between cloud
+  middles over a texel or two (about 1.6 km at 35°). Any cloud in a band was stretched into
+  vertical streaks, and SDF skips could jump across a band and clip the next cloud. Fixes:
+  - **Separate clouds:** the baker now builds each cloud around (0, 0), measures its reach,
+    then places it only where it keeps `fltCloudGap` (250 m) clear of every placed cloud
+    (60 tries, coverage-weighted), otherwise leaves it out. Result: 73 clouds placed and 128
+    left out, so the 20 km tile is full at current cloud sizes. Smaller clouds would allow
+    more.
+  - **Step bands baked:** `_build_steadiness` stores, per centre-map texel, steadiness
+    (1 − smoothstep(25, 120 m, the largest jump in cloud middle to any neighbour; open air on
+    both sides counts as no jump)) and the chamfer distance to the nearest band, less one
+    texel. The texture is now RGBA half: offset xz, steadiness, band distance.
+  - **Shader:** base density × steadiness in the march, the sun march and shadows. With steps
+    on, SDF skips are capped at band distance / |ray.xz|. The old blanket 0.75 skip factor is
+    gone.
+  - `cloud_step_test`: 100% of points inside clouds level to 0.5 m; 100% of cloud is kept
+    outside the bands. Before the separation, overlapping clouds put 53% of cloud in bands.
+    Renders at 35° and 10° show clean, separate, level clouds with no streaks.
 - Layers: `_pick_layer` in the baker picks a base from `fltLayerBaseArray`, weighted by
   `fltLayerShareArray`. Defaults: coverage 0.3, towers 0.04, deck 0.18.
 

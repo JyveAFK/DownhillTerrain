@@ -30,6 +30,10 @@ extends Resource
 ## Scattered layers: each cloud picks one of these base heights (metres above the slope), so
 ## clouds gather at a few levels with clear air between. Empty = one layer at fltCumulusBase.
 @export var fltLayerBaseArray: PackedFloat32Array = PackedFloat32Array([900.0, 2500.0, 4300.0])
+## Clear air kept between neighbouring clouds (metres): each cloud stands alone, so on a slope
+## each gets its own level and the steps between levels fall in the gaps. Clouds that find no
+## clear spot are left out.
+@export var fltCloudGap: float = 250.0
 ## Share of the clouds in each layer (same order; missing entries count as 1).
 @export var fltLayerShareArray: PackedFloat32Array = PackedFloat32Array([0.5, 0.3, 0.2])
 ## Mid-level deck base height and maximum thickness (metres).
@@ -76,6 +80,10 @@ extends Resource
 ## The renderer drops each cloud by the slope at its middle, so every cloud keeps a level
 ## base and the step down to the next cloud happens in the gaps.
 @export var fltCentreOffsetArray: PackedFloat32Array
+## Per texel: (steadiness 0..1, metres to the nearest step band). Steadiness is 1 inside a
+## single cloud and 0 in the bands where one cloud's level hands over to the next; the shader
+## fades cloud out there and never skips across a band (see the baker's _build_steadiness).
+@export var fltCentreSteadyArray: PackedFloat32Array
 ## Longest centre offset in the map (metres): how far the stepped clouds can sit from the
 ## smooth slope, sideways.
 @export var fltCentreReachMax: float = 0.0
@@ -110,17 +118,19 @@ func get_shape_texture() -> ImageTexture3D:
 
 ## True if the bake included the cloud centre map (older bakes did not).
 func has_centre_map() -> bool:
-	return fltCentreOffsetArray.size() == intCentreSize * intCentreSize * 2
+	return fltCentreOffsetArray.size() == intCentreSize * intCentreSize * 2 \
+		and fltCentreSteadyArray.size() == intCentreSize * intCentreSize * 2
 
 
-## The cloud centre map as a texture: RG half floats (offsets in metres), wraps with the tile.
+## The cloud centre map as a texture, wrapping with the tile, RGBA half floats:
+## RG = offset to the cloud's middle (m), B = steadiness, A = metres to the nearest step band.
 func get_centre_texture() -> ImageTexture:
 	if resCentreTexture == null and has_centre_map():
-		var imgCentre := Image.create(intCentreSize, intCentreSize, false, Image.FORMAT_RGH)
+		var imgCentre := Image.create(intCentreSize, intCentreSize, false, Image.FORMAT_RGBAH)
 		for intZ in intCentreSize:
 			for intX in intCentreSize:
 				var intI := (intZ * intCentreSize + intX) * 2
-				imgCentre.set_pixel(intX, intZ, Color(fltCentreOffsetArray[intI], fltCentreOffsetArray[intI + 1], 0.0))
+				imgCentre.set_pixel(intX, intZ, Color(fltCentreOffsetArray[intI], fltCentreOffsetArray[intI + 1], fltCentreSteadyArray[intI], fltCentreSteadyArray[intI + 1]))
 		resCentreTexture = ImageTexture.create_from_image(imgCentre)
 	return resCentreTexture
 
@@ -128,6 +138,15 @@ func get_centre_texture() -> ImageTexture:
 ## The offset (x, z) to the middle of the cloud at a tile position (bilinear, wraps), as the
 ## shader reads it.
 func get_centre_offset(vc2TilePos: Vector2) -> Vector2:
+	return _centre_lookup(fltCentreOffsetArray, vc2TilePos)
+
+
+## Steadiness (0 in the step bands between clouds, 1 inside a cloud) at a tile position.
+func get_centre_steadiness(vc2TilePos: Vector2) -> float:
+	return _centre_lookup(fltCentreSteadyArray, vc2TilePos).x
+
+
+func _centre_lookup(fltArray: PackedFloat32Array, vc2TilePos: Vector2) -> Vector2:
 	if not has_centre_map():
 		return Vector2.ZERO
 	var fltTexel := fltTileSize / float(intCentreSize)
@@ -142,7 +161,7 @@ func get_centre_offset(vc2TilePos: Vector2) -> Vector2:
 		for intDx in 2:
 			var intI := (posmod(intZ0 + intDz, intCentreSize) * intCentreSize + posmod(intX0 + intDx, intCentreSize)) * 2
 			var fltW := (fltTx if intDx == 1 else 1.0 - fltTx) * (fltTz if intDz == 1 else 1.0 - fltTz)
-			vc2Sum += Vector2(fltCentreOffsetArray[intI], fltCentreOffsetArray[intI + 1]) * fltW
+			vc2Sum += Vector2(fltArray[intI], fltArray[intI + 1]) * fltW
 	return vc2Sum
 
 
