@@ -98,6 +98,18 @@ extends Resource
 ## Height in metres of the rough, broken ground on rock patches.
 @export var rock_patch_relief: float = 6.0
 
+@export_group("Snow")
+## The snowy-mountain look: snow on the ground instead of grass, rock showing through on the
+## steep faces and rock patches, snow-laden trees, and frozen pools (ice) instead of water.
+## Off = the usual grass, forest and water.
+@export var snowy: bool = false
+## With snow on: pools are frozen over. Their bowls are filled up to the water level, so the
+## ice is flat ground you can ride across (ice_amount says where). Off = open water as usual.
+@export var freeze_pools: bool = true
+## With snow on: how much steeper than the slope (degrees) the ground must be before bare
+## rock shows through the snow. Lower = more rock.
+@export var snow_rock_steepness: float = 24.0
+
 @export_group("Cell overrides")
 @export var overrides: Array[DownhillTerrainCellOverride] = []
 
@@ -291,7 +303,30 @@ func height(x: float, z: float) -> float:
 		var p := _pool_at(x, z)
 		if not p.is_empty():
 			h = _cut_pool(h, x, z, p)
+			if is_frozen():
+				h = maxf(h, p.level) # Frozen: the bowl is filled with ice, flat at the water level.
 	return h
+
+
+## True when pools are frozen over (snowy, with freeze_pools on).
+func is_frozen() -> bool:
+	return snowy and freeze_pools and pools and pool_chance > 0.0
+
+
+## 0 to 1: how much of the ground here is ice (frozen pools; 0 when not frozen). Eases from 1
+## to 0 just past the shore. Safe on any thread after prepare().
+func ice_amount(x: float, z: float) -> float:
+	if not is_frozen():
+		return 0.0
+	var p := _pool_at(x, z)
+	if p.is_empty():
+		return 0.0
+	var dx: float = x - p.x
+	var dz: float = z - p.z
+	var d := sqrt(dx * dx + dz * dz)
+	var angle := atan2(dz, dx)
+	var shore: float = p.radius * 0.78 * (1.0 + 0.14 * sin(3.0 * angle + p.wave_a) + 0.08 * sin(5.0 * angle + p.wave_b))
+	return 1.0 - smoothstep(shore + 0.8, shore + 2.0, d) # The ice fills the shallow ring just past the shore too.
 
 
 ## Height above the smooth slope (the ground with the tilt taken out).

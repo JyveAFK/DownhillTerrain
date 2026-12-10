@@ -110,6 +110,8 @@ signal progress(done: int, total: int)
 @export_range(0, 2) var tree_detail_boost: int = 1
 ## Ground colour under trees, also the colour trees start from as they fade in.
 @export var forest_floor_color: Color = Color(0.14, 0.18, 0.08)
+## The same on a snowy mountain (DownhillTerrainSettings.snowy): shaded snow under the trees.
+@export var snow_forest_floor_color: Color = Color(0.66, 0.72, 0.8)
 ## How much distant trees grow to make up for being fewer (0 = all the same size).
 @export_range(0.0, 1.0) var tree_grow_rate: float = 0.25
 
@@ -177,7 +179,7 @@ func _ready() -> void:
 	print("[DownhillTerrain] stage 2/3: materials and tree meshes")
 	_make_materials()
 	_indices = _make_indices(cell_resolution)
-	var source := tree_mesh if tree_mesh != null else _make_tree_model()
+	var source := tree_mesh if tree_mesh != null else _make_tree_model(settings.snowy)
 	_tree_model = _prepare_tree_model(source)
 	_tree_card = _make_tree_card()
 	await _bake_tree_card(source)
@@ -212,6 +214,56 @@ static func is_compatibility_renderer() -> bool:
 ## Ground height at a scene position (the position your nodes use), in scene coordinates.
 func get_height(scene_x: float, scene_z: float) -> float:
 	return settings.height(scene_x + _origin_x, scene_z + _origin_z) - _origin_y
+
+
+## Trees standing within `radius` of a scene position (for bumping into them): an Array of
+## Vector3(scene x, scene z, tree height in metres). The same trees the cells draw close up.
+## Safe to call from the main thread once is_ready().
+func get_trees_near(scene_x: float, scene_z: float, radius: float) -> Array[Vector3]:
+	var out: Array[Vector3] = []
+	if not trees or not _started:
+		return out
+	var s := settings
+	var fine_size := s.cell_size / float(1 << max_lod) / float(tree_grid)
+	var wx0 := scene_x + _origin_x
+	var wz0 := scene_z + _origin_z
+	for fz in range(floori((wz0 - radius) / fine_size), floori((wz0 + radius) / fine_size) + 1):
+		for fx in range(floori((wx0 - radius) / fine_size), floori((wx0 + radius) / fine_size) + 1):
+			var t := _tree_at(s, fx, fz, fine_size)
+			if t == Vector3.ZERO:
+				continue
+			var dx := t.x - wx0
+			var dz := t.y - wz0
+			if dx * dx + dz * dz <= radius * radius:
+				out.append(Vector3(t.x - _origin_x, t.y - _origin_z, t.z))
+	return out
+
+
+## The tree in one square of the finest tree grid, as Vector3(world x, world z, height), or
+## Vector3.ZERO for none. Mirrors the placement in _build (finest level), so it agrees with
+## the trees drawn close up.
+func _tree_at(s: DownhillTerrainSettings, fx: int, fz: int, fine_size: float) -> Vector3:
+	var wet := forest_threshold(s)
+	var wx := (float(fx) + _hash(fx, fz, 11)) * fine_size
+	var wz := (float(fz) + _hash(fx, fz, 12)) * fine_size
+	var moist := s.moisture(wx, wz)
+	if moist <= wet:
+		return Vector3.ZERO
+	var ht := s.height(wx, wz)
+	var slope_x := s.height(wx + 15.0, wz) - ht
+	var slope_z := s.height(wx, wz + 15.0) - ht
+	var cover := ground_cover(s, moist, s.rock_patch(wx, wz), 15.0 / sqrt(slope_x * slope_x + slope_z * slope_z + 225.0)).x
+	if cover <= 0.02 or _hash(fx, fz, 13) > pow(cover, 0.6):
+		return Vector3.ZERO
+	if ht < s.water_level(wx, wz) + 0.5:
+		return Vector3.ZERO
+	return Vector3(wx, wz, tree_height * (0.7 + 0.6 * _hash(fx, fz, 15)))
+
+
+## How much of the ground at a scene position is ice, 0 to 1 (frozen pools on a snowy
+## mountain; always 0 otherwise).
+func get_ice(scene_x: float, scene_z: float) -> float:
+	return settings.ice_amount(scene_x + _origin_x, scene_z + _origin_z)
 
 
 ## The pool water surface over a scene position, in scene coordinates (-INF = no pool there).
@@ -762,9 +814,10 @@ func _tree_level(cell_level: int) -> int:
 static func ground_cover(s: DownhillTerrainSettings, moist: float, rock_patch: float, normal_y: float) -> Vector2:
 	var angle := rad_to_deg(acos(clampf(normal_y, -1.0, 1.0)))
 	var steep := angle - s.tilt_degrees
-	var rock := maxf(rock_patch, smoothstep(s.rock_steepness - 5.0, s.rock_steepness + 5.0, steep))
+	var limit := s.snow_rock_steepness if s.snowy else s.rock_steepness # Snow clings to steeper ground than grass shows.
+	var rock := maxf(rock_patch, smoothstep(limit - 5.0, limit + 5.0, steep))
 	var wet := forest_threshold(s)
-	var forest := smoothstep(wet, wet + 0.12, moist) * (1.0 - rock) * smoothstep(s.rock_steepness, s.rock_steepness - 8.0, steep)
+	var forest := smoothstep(wet, wet + 0.12, moist) * (1.0 - rock) * smoothstep(limit, limit - 8.0, steep)
 	return Vector2(forest, rock)
 
 
@@ -806,6 +859,7 @@ func _build(key: Vector3i) -> void:
 	colours.resize(main + 4 * vw)
 	var low := INF
 	var high := -INF
+	var frozen := s.is_frozen()
 	for j in vw:
 		var wz := oz + float(j) * step
 		for i in vw:
@@ -818,7 +872,8 @@ func _build(key: Vector3i) -> void:
 			var v := j * vw + i
 			vertices[v] = Vector3(float(i) * step, h, float(j) * step)
 			normals[v] = normal
-			colours[v] = Color(moist, cover.x, cover.y, 1.0)
+			# Alpha: ice (frozen pools) on a snowy mountain; unused otherwise.
+			colours[v] = Color(moist, cover.x, cover.y, s.ice_amount(wx, wz) if frozen else 1.0)
 			low = minf(low, h)
 			high = maxf(high, h)
 
@@ -859,7 +914,7 @@ func _build(key: Vector3i) -> void:
 	# Pool water: a flat disc for each pool whose middle is in this cell.
 	var water: ArrayMesh = null
 	var water_vertices := 0
-	if pool_water and size <= pool_cell_size:
+	if pool_water and size <= pool_cell_size and not s.is_frozen():
 		var found := s.pools_in(ox, oz, size)
 		if not found.is_empty():
 			var wv := PackedVector3Array()
@@ -1043,7 +1098,7 @@ func _make_materials() -> void:
 	bumps.bump_strength = 6.0
 	if terrain_material == null:
 		terrain_material = ShaderMaterial.new()
-		terrain_material.shader = load(_SHADERS + "terrain.gdshader")
+		terrain_material.shader = load(_SHADERS + ("terrain_snow.gdshader" if settings.snowy else "terrain.gdshader"))
 	terrain_material.set_shader_parameter("detail_noise", grey)
 	terrain_material.set_shader_parameter("detail_normal", bumps)
 	if pool_water and water_material == null:
@@ -1053,6 +1108,10 @@ func _make_materials() -> void:
 		water_material.set_shader_parameter("clear_depth", 5.0)
 	_tree_card_material = ShaderMaterial.new()
 	_tree_card_material.shader = load(_SHADERS + "tree_billboard.gdshader")
+	if settings.snowy:
+		# Snow-laden cards (used as they are where no card texture is baked).
+		_tree_card_material.set_shader_parameter("foliage_color", Color(0.32, 0.4, 0.36))
+		_tree_card_material.set_shader_parameter("foliage_top_color", Color(0.86, 0.9, 0.94))
 	_tree_materials = [_tree_card_material]
 	_push_origin()
 
@@ -1084,7 +1143,7 @@ func _setup_tree_fades() -> void:
 		_tree_fade.model_start = -2.0
 		_tree_fade.model_end = -1.0
 	for m in _fade_materials():
-		m.set_shader_parameter("forest_floor_color", forest_floor_color)
+		m.set_shader_parameter("forest_floor_color", snow_forest_floor_color if settings.snowy else forest_floor_color)
 		m.set_shader_parameter("density_distance", _tree_fade.density)
 		m.set_shader_parameter("model_fade_start", _tree_fade.model_start)
 		m.set_shader_parameter("model_fade_end", _tree_fade.model_end)
@@ -1219,12 +1278,23 @@ func _bake_tree_card(source: Mesh) -> void:
 	print("[DownhillTerrain] tree cards: baked %dx%d from the tree model" % [width_px, height_px])
 
 
-static func _make_tree_model() -> Mesh:
+static func _make_tree_model(snowy := false) -> Mesh:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	_cone(st, 0.0, 0.3, 0.035, 0.03, 5, Color(0.2, 0.13, 0.08))
-	_cone(st, 0.16, 0.72, 0.27, 0.0, 7, Color(0.08, 0.2, 0.05))
-	_cone(st, 0.45, 1.0, 0.19, 0.0, 7, Color(0.13, 0.27, 0.07))
+	if snowy:
+		# Snow-laden: darker needles with a thick white cap over the top of each tier, and a
+		# third, small tier at the top. The caps sit just above the green so the green shows
+		# as a dark fringe round the bottom of each tier.
+		_cone(st, 0.14, 0.62, 0.29, 0.0, 8, Color(0.06, 0.15, 0.08))
+		_cone(st, 0.26, 0.64, 0.25, 0.0, 8, Color(0.9, 0.93, 0.97))
+		_cone(st, 0.4, 0.86, 0.21, 0.0, 8, Color(0.07, 0.17, 0.09))
+		_cone(st, 0.5, 0.88, 0.18, 0.0, 8, Color(0.92, 0.95, 0.98))
+		_cone(st, 0.66, 1.0, 0.12, 0.0, 7, Color(0.08, 0.18, 0.1))
+		_cone(st, 0.74, 1.01, 0.1, 0.0, 7, Color(0.95, 0.97, 1.0))
+	else:
+		_cone(st, 0.16, 0.72, 0.27, 0.0, 7, Color(0.08, 0.2, 0.05))
+		_cone(st, 0.45, 1.0, 0.19, 0.0, 7, Color(0.13, 0.27, 0.07))
 	st.generate_normals()
 	var material := StandardMaterial3D.new()
 	material.vertex_color_use_as_albedo = true

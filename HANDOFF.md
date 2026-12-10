@@ -11,6 +11,7 @@ the design and the reasons for it; the exact values are in the code, which is th
   height-based, hills stay vertical, and no overhangs appear.
 - Water: only occasional small pools, where a ledge can hold them. Not much water.
 - Biomes: no beaches, no snow, no tree line. Grass, rock, forest areas and small pools.
+  (Later: snow added as an option, see *Snowy mountain option*.)
 - Ground shape: mix it up, with ledges and very occasional rises that climb and then drop
   steeply on the far side, still height-based.
 - Clouds: not the NoiseTerrain sky clouds. Use the owner's WebSDFCloud
@@ -187,6 +188,26 @@ all are gone by 0.25 as before. The shader `tree_thin` and the CPU `tree_weights
 A first attempt (fading each tree from the top of its rank band down to its rank) made trees
 ranked near 1 vanish within a frame or two: NoisyTerrain's pop test went from 0 to 717 pops.
 It was replaced by the fix above.
+
+## Snowy mountain option (10 Dec 2026, for SnowTime)
+
+Owner's request: the snowy-mountain look goes in this repo as an option (snow, rock,
+snow-laden trees, ice instead of pools), for the SnowTime snowboard game.
+
+- `DownhillTerrainSettings.snowy` (off by default, so nothing changes unless ticked),
+  `freeze_pools`, `snow_rock_steepness`. `ground_cover` uses `snow_rock_steepness` in place
+  of `rock_steepness` when snowy (snow clings to steeper ground than grass shows).
+- Frozen pools: `height()` takes `max(cut, level)` inside a pool's reach, so the bowl and the
+  shallow ring just past the shore are flat at the water level. `ice_amount()` mirrors the
+  shore shape (fades out 0.8 to 2 m past the shore, where that ring ends). The cell builder
+  stores it in vertex alpha (alpha was unused) and skips the water discs.
+- `terrain_snow.gdshader` reads the same vertex colours as `terrain.gdshader`, plus alpha.
+- `_make_tree_model(snowy)`: three tiers with white caps. Card colours are set for the
+  unbaked (headless) case; baked cards come from the model, so they match.
+- `get_trees_near()` / `_tree_at()` repeat the finest-level tree placement from `_build`
+  so a game can bump into the trees it sees close up. Keep the two in step.
+- Checked: `screenshot.gd --snow` (start view): snow, snowy forest, ice patches and clouds
+  render with no shader errors. It is slow on software rendering (about 3 minutes a view).
 
 ## Known, not done
 
