@@ -226,6 +226,7 @@ var _lift_b := Vector2.ZERO
 var _lift_c := Vector2.ZERO # Bottom (by the village) and top of the second, village lift.
 var _lift_d := Vector2.ZERO
 var _start_level := 0.0
+var _start_dir := Vector2(0.0, -1.0)
 var _lift_cache := {} # Vector2i -> PackedVector2Array (the lift in that square, or empty)
 var _lift_mutex := Mutex.new()
 var _pool_mutex := Mutex.new()
@@ -406,9 +407,14 @@ func height(x: float, z: float) -> float:
 		h = lerpf(h, _runout_height(x, z), runout)
 		return h # no pools on the run-out
 	if _course_live and course_start_flat > 0.0:
-		var pad := 1.0 - smoothstep(course_start_flat * 0.5, course_start_flat * 0.5 + 50.0, Vector2(x, z).distance_to(_course_pts[0]))
+		var half := course_start_flat * 0.5
+		var rel := Vector2(x, z) - _course_pts[0]
+		var pad := 1.0 - smoothstep(half, half + 50.0, rel.length())
 		if pad > 0.0:
-			return lerpf(h, _start_level, pad)
+			# Level to the pad's downhill edge (cut into the slope there), then on down at the
+			# mountain's slope, so it runs off the pad without a lip.
+			var t := rel.dot(_start_dir)
+			return lerpf(h, _start_level - _slope * maxf(t - half, 0.0), pad)
 	if groom > 0.0:
 		return h # nor on the piste
 	if pools and pool_chance > 0.0:
@@ -724,7 +730,9 @@ func _make_course() -> void:
 	# The run-out's level: the ground at the finish (groomed), before the run-out exists.
 	_course_live = true
 	_runout_level = _ground(_runout_from.x, _runout_from.y, along(_runout_from.x, _runout_from.y), course_groom)
-	_start_level = _ground(_course_pts[0].x, _course_pts[0].y, along(_course_pts[0].x, _course_pts[0].y), course_groom)
+	_start_dir = downhill_direction(_course_pts[0].x, _course_pts[0].y)
+	var edge := _course_pts[0] + _start_dir * course_start_flat * 0.5
+	_start_level = _ground(edge.x, edge.y, along(edge.x, edge.y), course_groom)
 	print("[DownhillTerrain] course: %.0f m with a %.0f m run-out, %d points, lift %.0f m" % [
 		course_length, course_runout, _course_pts.size(), _lift_a.distance_to(_lift_b) if course_lift_offset != 0.0 else 0.0])
 
