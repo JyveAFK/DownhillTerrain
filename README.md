@@ -68,6 +68,8 @@ Tick `snowy` in the settings' Snow group for a snowy mountain instead of grass:
   glints in the sun.
 - **Rock** shows through on ground more than `snow_rock_steepness` (24) degrees steeper than
   the slope, and on rock patches, with snow caught on the parts that face up.
+- **Sun glare:** `snow_roughness` (0.9, higher is more matt), `snow_shine` (0.22, the
+  specular) and `ice_roughness` (0.22). Raise the roughness if the sun glares off the snow.
 - **Snow-laden trees:** the built-in conifer gets three tiers, each with a white cap over
   dark needles. The ground under the forest is shaded snow (`snow_forest_floor_color` on the
   node). Your own `tree_mesh` is used as it is.
@@ -115,9 +117,24 @@ swinging from side to side (`course_swing` metres, over `course_swing_length`), 
 - After the finish the ground levels out into a run-out (`course_runout` long,
   `course_runout_width` wide), for a village. The last stretch before the finish eases into it.
 - A straight lift line is cut through the trees from the run-out to beside the start
-  (`course_lift_offset` beside the piste's widest swing, `course_lift_width` wide).
+  (`course_lift_offset` beside the piste's widest swing, `course_lift_width` wide), and a
+  second from the village up the other side (`course_village_lift` metres long, 0 = none).
+- The start is a flat pad (`course_start_flat` metres across, easing into the slope over
+  50 m more), so a race can wait there before pushing off.
 - For a game: `get_course_points()` (world x, z every 8 m, start to end of the run-out),
-  `get_course_finish_index()`, `get_lift_ends()`, `course_distance(x, z)`, `course_clear()`.
+  `get_course_finish_index()`, `get_lift_ends()`, `get_runout()`, `course_distance(x, z)`,
+  `course_clear()`.
+
+## Lifts
+
+Turn on `lifts` for chairlift lines across the whole mountain. It is split into squares
+`lift_spacing` metres across; each square holds one lift by `lift_chance`, `lift_length_min`
+to `lift_length_max` long, turned up to `lift_angle` degrees from level across the slope.
+The trees are cut under each (`lift_width`). None run through a course's start or run-out.
+The terrain only makes the cut: a game builds the pylons and chairs from `lifts_near(x, z,
+radius)` (each `{key, a, b}`, bottom first; the course's lifts are in it too) or
+`lift_in(square)`. `keep_clear(x, z)` is true wherever trees are kept off (trails, course,
+lifts).
 - `tools/course_map.gd` draws a course from above and prints its slope and any trees on it.
 
 ## Floating origin

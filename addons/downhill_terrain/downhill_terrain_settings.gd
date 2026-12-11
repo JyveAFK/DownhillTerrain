@@ -109,6 +109,11 @@ extends Resource
 ## With snow on: how much steeper than the slope (degrees) the ground must be before bare
 ## rock shows through the snow. Lower = more rock.
 @export var snow_rock_steepness: float = 24.0
+## With snow on: how rough the snow is (0 = mirror, 1 = matt). Higher = less sun glare.
+@export_range(0.0, 1.0) var snow_roughness: float = 0.9
+## With snow on: how much the snow shines in the sun (specular), and how rough the ice is.
+@export_range(0.0, 1.0) var snow_shine: float = 0.22
+@export_range(0.0, 1.0) var ice_roughness: float = 0.22
 
 @export_group("Trails")
 ## Trails through the forest: corridors with no trees that wind down the slope, so there is
@@ -157,6 +162,27 @@ extends Resource
 ## side; 0 = no lift), and the width of the cut through the trees under it.
 @export var course_lift_offset: float = 60.0
 @export var course_lift_width: float = 12.0
+## A flat pad at the start, so a race can wait there before pushing off: metres across its
+## flat middle (it eases into the slope over 50 m more). 0 = none.
+@export var course_start_flat: float = 24.0
+## A second lift from the village, up the other side of the run-out: metres long (0 = none).
+@export var course_village_lift: float = 650.0
+
+@export_group("Lifts")
+## Chairlifts across the slope all over the mountain (SnowTime builds the pylons and chairs;
+## the terrain cuts a clear line through the trees under each). The mountain is split into
+## squares lift_spacing metres across, and each square may hold one lift (lift_chance).
+@export var lifts: bool = false
+@export var lift_spacing: float = 1100.0
+@export_range(0.0, 1.0) var lift_chance: float = 0.6
+## How long each lift is (metres, picked between these).
+@export var lift_length_min: float = 350.0
+@export var lift_length_max: float = 700.0
+## How far a lift turns from level across the slope (degrees, either way): 0 = straight
+## across, 90 = straight up the fall line.
+@export_range(0.0, 90.0) var lift_angle: float = 25.0
+## Width of the cut through the trees under each lift (metres).
+@export var lift_width: float = 12.0
 
 @export_group("Cell overrides")
 @export var overrides: Array[DownhillTerrainCellOverride] = []
@@ -197,6 +223,12 @@ var _runout_dir := Vector2.ZERO
 var _runout_level := 0.0
 var _lift_a := Vector2.ZERO # Bottom (by the village) and top (by the start) of the lift.
 var _lift_b := Vector2.ZERO
+var _lift_c := Vector2.ZERO # Bottom (by the village) and top of the second, village lift.
+var _lift_d := Vector2.ZERO
+var _start_level := 0.0
+var _start_dir := Vector2(0.0, -1.0)
+var _lift_cache := {} # Vector2i -> PackedVector2Array (the lift in that square, or empty)
+var _lift_mutex := Mutex.new()
 var _pool_mutex := Mutex.new()
 
 
@@ -237,6 +269,7 @@ func prepare() -> void:
 	_dir = Vector2(sin(heading), -cos(heading))
 	_make_waves()
 	_pool_cache.clear()
+	_lift_cache.clear()
 	_make_course()
 	_cells.clear()
 	for o in overrides:
@@ -373,6 +406,15 @@ func height(x: float, z: float) -> float:
 	if runout > 0.0:
 		h = lerpf(h, _runout_height(x, z), runout)
 		return h # no pools on the run-out
+	if _course_live and course_start_flat > 0.0:
+		var half := course_start_flat * 0.5
+		var rel := Vector2(x, z) - _course_pts[0]
+		var pad := 1.0 - smoothstep(half, half + 50.0, rel.length())
+		if pad > 0.0:
+			# Level to the pad's downhill edge (cut into the slope there), then on down at the
+			# mountain's slope, so it runs off the pad without a lip.
+			var t := rel.dot(_start_dir)
+			return lerpf(h, _start_level - _slope * maxf(t - half, 0.0), pad)
 	if groom > 0.0:
 		return h # nor on the piste
 	if pools and pool_chance > 0.0:
@@ -666,6 +708,11 @@ func _make_course() -> void:
 	var off := furthest + course_width * 0.5 + absf(course_lift_offset)
 	_lift_a = bottom + line_side * off
 	_lift_b = _course_pts[0] - line_dir * 30.0 + line_side * off
+	# The village lift: from the other side of the run-out, up and a little away from the piste.
+	var up := -_runout_dir
+	var other := -line_side
+	_lift_c = _runout_from + _runout_dir * course_runout * 0.2 + other * (course_runout_width * 0.5 - 30.0)
+	_lift_d = _lift_c + (up + other * 0.3).normalized() * course_village_lift
 	# The grid: each segment goes in every square it might be the nearest piste for.
 	var pad := course_width * 0.5 + 34.0 + course_forest_band
 	_course_box = Rect2(_course_pts[0], Vector2.ZERO)
@@ -683,6 +730,9 @@ func _make_course() -> void:
 	# The run-out's level: the ground at the finish (groomed), before the run-out exists.
 	_course_live = true
 	_runout_level = _ground(_runout_from.x, _runout_from.y, along(_runout_from.x, _runout_from.y), course_groom)
+	_start_dir = downhill_direction(_course_pts[0].x, _course_pts[0].y)
+	var edge := _course_pts[0] + _start_dir * course_start_flat * 0.5
+	_start_level = _ground(edge.x, edge.y, along(edge.x, edge.y), course_groom)
 	print("[DownhillTerrain] course: %.0f m with a %.0f m run-out, %d points, lift %.0f m" % [
 		course_length, course_runout, _course_pts.size(), _lift_a.distance_to(_lift_b) if course_lift_offset != 0.0 else 0.0])
 
@@ -700,11 +750,97 @@ func course_distance(x: float, z: float) -> float:
 	return best
 
 
-## Metres from a world position to the middle of the cut under the lift (INF with none).
+## Metres from a world position to the middle of the cut under the course's lifts (INF with
+## none). The lifts across the mountain (the Lifts group) are in lift_clear().
 func lift_distance(x: float, z: float) -> float:
-	if not _course_live or course_lift_offset == 0.0:
+	if not _course_live:
 		return INF
-	return _segment_distance(Vector2(x, z), _lift_a, _lift_b)
+	var p := Vector2(x, z)
+	var best := INF
+	if course_lift_offset != 0.0:
+		best = _segment_distance(p, _lift_a, _lift_b)
+	if course_village_lift > 0.0:
+		best = minf(best, _segment_distance(p, _lift_c, _lift_d))
+	return best
+
+
+## True under a lift across the mountain (the Lifts group), where the trees are cut.
+func lift_clear(x: float, z: float) -> bool:
+	if not lifts or lift_spacing <= 0.0:
+		return false
+	var gx := floori(x / lift_spacing)
+	var gz := floori(z / lift_spacing)
+	var p := Vector2(x, z)
+	for dz in range(-1, 2):
+		for dx in range(-1, 2):
+			var ends := lift_in(Vector2i(gx + dx, gz + dz))
+			if ends.size() == 2 and _segment_distance(p, ends[0], ends[1]) < lift_width * 0.5:
+				return true
+	return false
+
+
+## True where trees are kept off: trails, the course (piste, run-out, its lifts) and the cuts
+## under the lifts across the mountain.
+func keep_clear(x: float, z: float) -> bool:
+	return on_trail(x, z) or (course and course_clear(x, z)) or lift_clear(x, z)
+
+
+## The lift across the mountain in one square of the Lifts grid: [bottom, top] (world x, z),
+## or empty for none. Safe on any thread after prepare().
+func lift_in(g: Vector2i) -> PackedVector2Array:
+	_lift_mutex.lock()
+	var cached = _lift_cache.get(g)
+	_lift_mutex.unlock()
+	if cached != null:
+		return cached
+	var ends := PackedVector2Array()
+	var sx := g.x * 7 + seed * 131
+	if _hash01(sx, g.y, 1201) < lift_chance:
+		var centre := (Vector2(g) + Vector2(0.25 + 0.5 * _hash01(sx, g.y, 1202), 0.25 + 0.5 * _hash01(sx, g.y, 1203))) * lift_spacing
+		var d := downhill_direction(centre.x, centre.y)
+		var dir := Vector2(-d.y, d.x).rotated(deg_to_rad(lift_angle) * (2.0 * _hash01(sx, g.y, 1204) - 1.0))
+		var half := lerpf(lift_length_min, lift_length_max, _hash01(sx, g.y, 1205)) * 0.5
+		var a := centre - dir * half
+		var b := centre + dir * half
+		if trend(a.x, a.y) > trend(b.x, b.y):
+			var t := a
+			a = b
+			b = t
+		# Not through a course's start or its village.
+		var clash := false
+		if _course_live:
+			for q: Vector2 in [a, centre, b]:
+				if _runout_weight(q.x, q.y) > 0.0 or q.distance_to(_course_pts[0]) < 150.0:
+					clash = true
+		if not clash:
+			ends = PackedVector2Array([a, b])
+	_lift_mutex.lock()
+	_lift_cache[g] = ends
+	_lift_mutex.unlock()
+	return ends
+
+
+## Every lift near a world position: an Array of {key, a (bottom), b (top)}, the course's lifts
+## first. For a game that builds the pylons and chairs.
+func lifts_near(x: float, z: float, radius: float) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	var p := Vector2(x, z)
+	if _course_live:
+		if course_lift_offset != 0.0 and _segment_distance(p, _lift_a, _lift_b) < radius:
+			out.append({"key": "course", "a": _lift_a, "b": _lift_b})
+		if course_village_lift > 0.0 and _segment_distance(p, _lift_c, _lift_d) < radius:
+			out.append({"key": "village", "a": _lift_c, "b": _lift_d})
+	if lifts and lift_spacing > 0.0:
+		var r := int(ceil(radius / lift_spacing)) + 1
+		var gx := floori(x / lift_spacing)
+		var gz := floori(z / lift_spacing)
+		for dz in range(-r, r + 1):
+			for dx in range(-r, r + 1):
+				var g := Vector2i(gx + dx, gz + dz)
+				var ends := lift_in(g)
+				if ends.size() == 2 and _segment_distance(p, ends[0], ends[1]) < radius:
+					out.append({"key": "%d,%d" % [g.x, g.y], "a": ends[0], "b": ends[1]})
+	return out
 
 
 ## True where the course keeps the ground clear of trees (the piste, the run-out, the lift).
@@ -741,6 +877,11 @@ func get_course_finish_index() -> int:
 ## The lift's bottom (by the run-out) and top (by the start), world x, z.
 func get_lift_ends() -> PackedVector2Array:
 	return PackedVector2Array([_lift_a, _lift_b]) if _course_live and course_lift_offset != 0.0 else PackedVector2Array()
+
+
+## The middle of the run-out's flat (world x, z) and the way it runs (on from the finish).
+func get_runout() -> Array:
+	return [_runout_from, _runout_dir] if _course_live else []
 
 
 ## How much a position is on the run-out (0 to 1): from a little before the finish to its end,
