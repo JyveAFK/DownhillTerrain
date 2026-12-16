@@ -26,7 +26,12 @@ uniform float rock_snow_cover : hint_range(0.0, 1.0) = 0.65;
 uniform float snow_roughness : hint_range(0.0, 1.0) = 0.9;
 uniform float snow_specular : hint_range(0.0, 1.0) = 0.22;
 uniform float ice_roughness : hint_range(0.0, 1.0) = 0.22;
-uniform float sparkle_strength : hint_range(0.0, 2.0) = 0.3;
+uniform float sparkle_strength : hint_range(0.0, 2.0) = 0.6;
+// Wind ripples (sastrugi): long, low ridges the wind carves across the snow, and how strong.
+uniform float ripple_strength : hint_range(0.0, 1.0) = 0.5;
+uniform vec2 wind_direction = vec2(0.8, 0.6);
+// Snow in the hollows of its own bumps is a little bluer (light scattered through it).
+uniform vec3 snow_shade_color : source_color = vec3(0.7, 0.8, 0.95);
 
 varying vec3 world_pos;
 varying vec3 world_normal;
@@ -55,12 +60,26 @@ void fragment() {
 	float rock_amount = COLOR.b;
 	float ice = clamp(COLOR.a, 0.0, 1.0);
 
-	// Soft drifts and wind ripples close to the camera (gentler than the grass bumps).
+	// Soft drifts close to the camera (gentler than the grass bumps), then wind ripples:
+	// the same noise stretched long across the wind, at two sizes, fading out with distance.
+	float near = smoothstep(400.0, 20.0, dist);
 	vec3 bump = texture(detail_normal, xz / 24.0).rgb * 2.0 - 1.0;
-	n = normalize(n + vec3(bump.x, 0.0, bump.y) * 0.18 * (1.0 - ice) * smoothstep(400.0, 20.0, dist));
+	vec2 wd = normalize(wind_direction);
+	vec2 wxz = vec2(dot(xz, wd), dot(xz, vec2(-wd.y, wd.x)));
+	vec3 ripple = texture(detail_normal, wxz * vec2(1.0 / 3.0, 1.0 / 7.5)).rgb * 2.0 - 1.0;
+	vec3 ripple_fine = texture(detail_normal, wxz * vec2(1.0 / 0.9, 1.0 / 2.0) + 0.37).rgb * 2.0 - 1.0;
+	float ripple_near = smoothstep(70.0, 4.0, dist) * ripple_strength;
+	vec2 r2 = ripple.x * wd + ripple.y * vec2(-wd.y, wd.x);
+	vec2 rf2 = ripple_fine.x * wd + ripple_fine.y * vec2(-wd.y, wd.x);
+	vec2 tilt = bump.xy * 0.18 * near + r2 * 0.16 * ripple_near + rf2 * 0.1 * ripple_near * smoothstep(30.0, 4.0, dist);
+	n = normalize(n + vec3(tilt.x, 0.0, tilt.y) * (1.0 - ice));
+	// The low parts of the drifts (the bumps' own heights): the hollows.
+	float hollow = smoothstep(0.55, 0.25, texture(detail_noise, xz / 24.0).r);
 
 	// Snow: fresh powder where it is "wet" (snowfall), packed and bluer where it is dry.
-	vec3 colour = mix(snow_packed_color, snow_color, smoothstep(0.25, 0.7, moist)) * (0.94 + 0.08 * n_mid);
+	float fresh = smoothstep(0.25, 0.7, moist);
+	vec3 colour = mix(snow_packed_color, snow_color, fresh) * (0.95 + 0.06 * n_mid + 0.03 * n_fine);
+	colour = mix(colour, colour * snow_shade_color, hollow * 0.35 * near);
 	// Forest: shaded, littered snow under the trees, the canopy colour as trees thin out.
 	float trees_here = pow(clamp(forest, 0.0, 1.0), 0.6);
 	colour = mix(colour, forest_floor_color * (0.85 + 0.3 * n_mid), trees_here * forest_floor_strength);
@@ -76,14 +95,21 @@ void fragment() {
 
 	// Ice: glassy, darker where "deeper" (noise), pale frost streaks across it.
 	float streak = smoothstep(0.6, 0.85, texture(detail_noise, vec2(xz.x * 0.02, xz.y * 0.25)).r);
-	vec3 ice_col = mix(ice_deep_color, ice_color, n_mid) + vec3(0.25) * streak;
+	// (Frost streaks only on flat ice: on a crevice's walls they would run in lines.)
+	vec3 ice_col = mix(ice_deep_color, ice_color, n_mid) + vec3(0.25) * streak * smoothstep(0.7, 0.95, n.y);
 	colour = mix(colour, ice_col, ice);
 
-	// A little glitter on the snow in the sun, close up.
-	float glint = step(0.9985, hash12(floor(xz * 9.0))) * smoothstep(25.0, 3.0, dist) * (1.0 - rock_mix) * (1.0 - ice);
+	// Glitter: a few ice crystals in every patch, each facing its own way, that flash when
+	// they face the camera, so they twinkle as you move.
+	vec2 cell = floor(xz * 7.0);
+	float pick = step(0.93, hash12(cell));
+	vec3 facet = normalize(n + (vec3(hash12(cell + 17.1), 0.0, hash12(cell + 41.7)) - vec3(0.5, 0.0, 0.5)) * 1.4);
+	float facing = dot(normalize((VIEW_MATRIX * vec4(facet, 0.0)).xyz), VIEW);
+	float glint = pick * smoothstep(0.96, 0.995, facing) * smoothstep(30.0, 2.0, dist) * (1.0 - rock_mix) * (1.0 - ice);
 
 	ALBEDO = colour;
-	ROUGHNESS = mix(mix(snow_roughness, 0.95, rock_mix), ice_roughness, ice);
+	// Packed, wind-blown snow is a little smoother (shinier) than fresh powder.
+	ROUGHNESS = mix(mix(snow_roughness - 0.08 * (1.0 - fresh), 0.95, rock_mix), ice_roughness, ice);
 	SPECULAR = mix(snow_specular, 0.6, ice);
 	EMISSION = vec3(glint * sparkle_strength);
 	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);

@@ -152,8 +152,17 @@ signal progress(done: int, total: int)
 ## instead of as one flat card. Doubles the atlas memory and adds three texture reads.
 @export var impostor_normal_map: bool = true
 
+@export_group("Rocks")
+## Rocks are drawn in cells up to this size (metres); bigger, further cells leave them out.
+## Where they go is set in the settings (Rocks group).
+@export var rock_cell_size: float = 256.0
+## Your own rock mesh (about 1 unit across, its middle at the origin). Empty = a lumpy
+## built-in one.
+@export var rock_mesh: Mesh
+
 @export_group("Materials")
 @export var terrain_material: ShaderMaterial
+@export var rock_material: Material
 @export var water_material: ShaderMaterial
 
 enum Profile { AUTO, FULL, LIGHT }
@@ -193,6 +202,7 @@ var _tree_card_material: ShaderMaterial
 var _tree_impostor: TreeImpostor
 var _tree_materials: Array[ShaderMaterial] = [] # Card and every model surface: all get the fade values.
 var _physics_material: PhysicsMaterial
+var _rock_model: Mesh
 var _tree_top_lod := 0 # The coarsest cell level that gets trees.
 var _tree_top_level := 0 # The tree level those cells hold (_tree_top_lod + boost).
 var _tree_fade := {} # Distances shared with the tree shaders; see _setup_tree_fades().
@@ -237,6 +247,13 @@ func start() -> void:
 	await _bake_tree_card(source)
 	await _bake_tree_impostor(source)
 	_setup_tree_fades()
+	if settings.rocks:
+		_rock_model = rock_mesh if rock_mesh != null else _make_rock_mesh()
+		if rock_material == null:
+			var rm := ShaderMaterial.new()
+			rm.shader = load(_SHADERS + "rock.gdshader")
+			rm.set_shader_parameter("snow_cover", 0.75 if settings.snowy else 0.0)
+			rock_material = rm
 	_physics_material = PhysicsMaterial.new()
 	_physics_material.friction = ground_friction
 	_physics_material.bounce = ground_bounce
@@ -315,6 +332,28 @@ func _tree_at(s: DownhillTerrainSettings, fx: int, fz: int, fine_size: float) ->
 	if s.keep_clear(wx, wz):
 		return Vector3.ZERO
 	return Vector3(wx, wz, tree_height * (0.7 + 0.6 * _hash(fx, fz, 15)))
+
+
+## Rocks within `radius` of a scene position (for bumping into them): an Array of
+## Vector4(scene x, scene z, size, height). Size is about half the rock's width; it stands
+## about 0.6 of its height out of the snow. The same rocks the cells draw.
+func get_rocks_near(scene_x: float, scene_z: float, radius: float) -> Array[Vector4]:
+	var out: Array[Vector4] = []
+	if not _started:
+		return out
+	for r in settings.rocks_near(scene_x + _origin_x, scene_z + _origin_z, radius):
+		out.append(Vector4(r.x - _origin_x, r.y - _origin_z, r.z, r.w))
+	return out
+
+
+## 0 to 1: how much a scene position is on a snow ramp (1 = on its face).
+func get_ramp(scene_x: float, scene_z: float) -> float:
+	return settings.features(scene_x + _origin_x, scene_z + _origin_z).y
+
+
+## 0 to 1: how much a scene position is over a crevice (1 = over the slot).
+func get_crevice(scene_x: float, scene_z: float) -> float:
+	return settings.crevice_amount(scene_x + _origin_x, scene_z + _origin_z)
 
 
 ## How much of the ground at a scene position is ice, 0 to 1 (frozen pools on a snowy
@@ -833,10 +872,21 @@ func _add_cell(r: Dictionary) -> void:
 		cell.add_child(_tree_instance(r, _tree_card, _tree_card_material, false))
 		if _cell_has_models(r.size):
 			cell.add_child(_tree_instance(r, _tree_model, null, true)) # Materials are on the mesh.
+	if r.rock_count > 0:
+		var multi := MultiMesh.new()
+		multi.transform_format = MultiMesh.TRANSFORM_3D
+		multi.mesh = _rock_model
+		multi.instance_count = r.rock_count
+		multi.buffer = r.rock_buffer
+		var rocks_node := MultiMeshInstance3D.new()
+		rocks_node.multimesh = multi
+		rocks_node.material_override = rock_material
+		rocks_node.name = "Rocks"
+		cell.add_child(rocks_node)
 	# Estimated memory: vertex (position, normal, colour), 16-bit indices, collision faces,
 	# pool water and tree instances (cards everywhere, models as well in close cells).
 	var trees_bytes: int = r.tree_count * 64 * (2 if _cell_has_models(r.size) else 1)
-	cell.set_meta("bytes", r.vertex_count * 20 + _indices.size() * 2 + r.faces.size() * 12 + r.water_vertices * 24 + trees_bytes)
+	cell.set_meta("bytes", r.vertex_count * 20 + _indices.size() * 2 + r.faces.size() * 12 + r.water_vertices * 24 + trees_bytes + r.rock_count * 48)
 	add_child(cell)
 	_nodes[r.key] = cell
 
@@ -940,6 +990,7 @@ func _build(key: Vector3i) -> void:
 	var low := INF
 	var high := -INF
 	var frozen := s.is_frozen()
+	var has_features := s.ramps or s.crevices or s.course_ramp_spacing > 0.0
 	for j in vw:
 		var wz := oz + float(j) * step
 		for i in vw:
@@ -962,8 +1013,16 @@ func _build(key: Vector3i) -> void:
 			var v := j * vw + i
 			vertices[v] = Vector3(float(i) * step, h, float(j) * step)
 			normals[v] = normal
-			# Alpha: ice (frozen pools) on a snowy mountain; unused otherwise.
-			colours[v] = Color(moist, cover.x, cover.y, s.ice_amount(wx, wz) if frozen else 1.0)
+			var ice := s.ice_amount(wx, wz) if frozen else 0.0
+			if has_features:
+				# Ramps are packed snow (dry, bluer); crevices are ice, with no rock or trees.
+				var feature := s.features(wx, wz)
+				moist = lerpf(moist, 0.0, feature.y * 0.8)
+				if feature.z > 0.0:
+					ice = maxf(ice, feature.z)
+					cover = cover * (1.0 - feature.z)
+			# Alpha: ice (frozen pools, crevices) on a snowy mountain; unused otherwise.
+			colours[v] = Color(moist, cover.x, cover.y, ice if s.snowy else 1.0)
 			low = minf(low, h)
 			high = maxf(high, h)
 
@@ -1127,10 +1186,55 @@ func _build(key: Vector3i) -> void:
 				tree_count += 1
 		tree_buffer.resize(tree_count * 16)
 
+	# Rocks: one possible rock per square of the settings' rock grid, sat on this cell's ground
+	# and sunk a third of their height into it.
+	var rock_buffer := PackedFloat32Array()
+	var rock_count := 0
+	if s.rocks and s.rock_spacing > 0.0 and size <= rock_cell_size and _rock_model != null:
+		var g0x := floori(ox / s.rock_spacing)
+		var g0z := floori(oz / s.rock_spacing)
+		var g1x := floori((ox + size) / s.rock_spacing)
+		var g1z := floori((oz + size) / s.rock_spacing)
+		for gz in range(g0z, g1z + 1):
+			for gx in range(g0x, g1x + 1):
+				var r := s.rock_in(gx, gz)
+				if r == Vector4.ZERO or r.x < ox or r.x >= ox + size or r.y < oz or r.y >= oz + size:
+					continue
+				var u := (r.x - ox) / step
+				var w := (r.y - oz) / step
+				var i0 := clampi(int(u), 0, n - 1)
+				var j0 := clampi(int(w), 0, n - 1)
+				var g := (j0 + 1) * gw + i0 + 1
+				var tx := u - float(i0)
+				var tz := w - float(j0)
+				var h := lerpf(lerpf(heights[g], heights[g + 1], tx), lerpf(heights[g + gw], heights[g + gw + 1], tx), tz)
+				var sx := gx * 7 + s.seed * 131
+				var angle := TAU * _hash(sx, gz, 1511)
+				var stretch := 0.75 + 0.5 * _hash(sx, gz, 1512)
+				var tilt := (_hash(sx, gz, 1513) - 0.5) * 0.5
+				var rock_basis := Basis(Vector3.UP, angle) * Basis(Vector3.RIGHT, tilt)
+				rock_basis = rock_basis * Basis.from_scale(Vector3(r.z * 2.0 * stretch, r.w, r.z * 2.0 / stretch))
+				var b := rock_count * 12
+				rock_buffer.resize(b + 12)
+				rock_buffer[b] = rock_basis.x.x
+				rock_buffer[b + 1] = rock_basis.y.x
+				rock_buffer[b + 2] = rock_basis.z.x
+				rock_buffer[b + 3] = r.x - ox
+				rock_buffer[b + 4] = rock_basis.x.y
+				rock_buffer[b + 5] = rock_basis.y.y
+				rock_buffer[b + 6] = rock_basis.z.y
+				rock_buffer[b + 7] = h + r.w * 0.2 # the mesh's middle; its top is about 0.6 out
+				rock_buffer[b + 8] = rock_basis.x.z
+				rock_buffer[b + 9] = rock_basis.y.z
+				rock_buffer[b + 10] = rock_basis.z.z
+				rock_buffer[b + 11] = r.y - oz
+				rock_count += 1
+
 	var result := {
 		"key": key, "mesh": mesh, "x": ox, "z": oz, "size": size, "base": base,
 		"tree_buffer": tree_buffer, "tree_count": tree_count, "vertex_count": vertices.size(),
 		"faces": faces, "water": water, "water_vertices": water_vertices,
+		"rock_buffer": rock_buffer, "rock_count": rock_count,
 	}
 	_mutex.lock()
 	_results.append(result)
@@ -1422,6 +1526,43 @@ func _bake_tree_impostor(source: Mesh) -> void:
 func get_tree_impostor() -> TreeImpostor:
 	return _tree_impostor
 
+
+
+## A lumpy rock about 1 unit across (radius 0.5), its middle at the origin: a sphere pushed
+## in and out by noise, with a flatter top and a few sharp faces.
+static func _make_rock_mesh() -> Mesh:
+	var sphere := SphereMesh.new()
+	sphere.radius = 0.5
+	sphere.height = 1.0
+	sphere.radial_segments = 14
+	sphere.rings = 8
+	var arrays := sphere.get_mesh_arrays()
+	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var noise := FastNoiseLite.new()
+	noise.seed = 7
+	noise.frequency = 1.6
+	noise.fractal_octaves = 3
+	for i in verts.size():
+		var v := verts[i]
+		var dir := v.normalized() if v.length() > 0.0001 else Vector3.UP
+		var bump := 1.0 + 0.35 * noise.get_noise_3dv(dir * 1.3)
+		v = dir * 0.5 * bump
+		if v.y > 0.25:
+			v.y = 0.25 + (v.y - 0.25) * 0.55 # a flatter top that snow can sit on
+		verts[i] = v
+	# Facets: no shared normals, so it reads as broken stone.
+	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for k in range(0, indices.size(), 3):
+		var a := verts[indices[k]]
+		var b := verts[indices[k + 1]]
+		var c := verts[indices[k + 2]]
+		var n := (c - a).cross(b - a).normalized()
+		for p: Vector3 in [a, b, c]:
+			st.set_normal(n)
+			st.add_vertex(p)
+	return st.commit()
 
 static func _make_tree_model(snowy := false) -> Mesh:
 	var st := SurfaceTool.new()
