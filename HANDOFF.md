@@ -258,6 +258,27 @@ through the trees, with occasional splits and joins, as a faster route.
 - `tools/course_map.gd`: 1500 m course, 0 trees on the piste, run-out drops 9.6 m; 3000 m
   twisty course, 1 uphill 8 m bit, steepest 36 degrees (hill sides).
 
+## Ramps, crevices, rocks (SnowTime build, 16 Dec 2026)
+
+- Owner asked for snow ramps, rocks jutting out and crevices to avoid (for SnowTime), and
+  for side trees further back from the piste (`course_tree_margin`).
+- `features(x, z)` returns (height change, ramp share, crevice share). `height()` adds it
+  after the start pad and before the groom early-return, so course ramps sit on the piste.
+  It runs for every height, so the first "is there one in this square" hash is written out
+  inline; the rest (`_ramp_near`, `_crevice_near`) only runs near a feature. A square's
+  checks (`_spot_ok`, the slope test) are cached in `_feature_cache` under a mutex.
+  `_spot_ok` and the ramp slope test use `_ground`, never `height`, to avoid recursion.
+- Cost: about 30% more per `height()` call with all three on (7.3 against 5.6 µs in a
+  GDScript loop); SnowTime's first batch went from 6.7 s to 7.1 s headless.
+- The vertex colour: ramps lower moisture (packed, bluer snow); crevices set alpha (ice) and
+  take away forest and rock. Alpha is now 0 (not 1) on a snowy mountain without frozen pools.
+- Rocks: `rock_in(gx, gz)` decides; `_build` puts a MultiMesh of them in cells up to
+  `rock_cell_size`, sat on the cell's own ground. The built-in mesh is a noisy, faceted sphere
+  (`_make_rock_mesh`), `shaders/rock.gdshader` adds snow on top.
+- Snow shader: wind ripples (the detail normal map stretched across `wind_direction`, two
+  sizes, close up), bluer hollows (`snow_shade_color` where the drift noise is low), glitter
+  that faces its own way and flashes as the view moves, packed snow a little shinier.
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run

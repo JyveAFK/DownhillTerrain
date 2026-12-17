@@ -167,6 +167,16 @@ extends Resource
 @export var course_start_flat: float = 24.0
 ## A second lift from the village, up the other side of the run-out: metres long (0 = none).
 @export var course_village_lift: float = 650.0
+## Metres of open snow kept between the piste's edge and the first trees, so a camera
+## behind a rider at the edge of the piste isn't stuck in the branches. The forest band
+## starts past this.
+@export var course_tree_margin: float = 3.0
+## Snow ramps on the piste, to the side of the line so they are a choice: metres along the
+## course between ramps (0 = none), metres from the start to the first one, and metres from
+## the middle of the piste (the sides take turns; the sign picks the first side).
+@export var course_ramp_spacing: float = 0.0
+@export var course_ramp_first: float = 150.0
+@export var course_ramp_offset: float = 9.0
 
 @export_group("Lifts")
 ## Chairlifts across the slope all over the mountain (SnowTime builds the pylons and chairs;
@@ -183,6 +193,50 @@ extends Resource
 @export_range(0.0, 90.0) var lift_angle: float = 25.0
 ## Width of the cut through the trees under each lift (metres).
 @export var lift_width: float = 12.0
+
+@export_group("Ramps")
+## Snow ramps (kickers) to jump off: a run-up that curves up to a lip, then drops away, set
+## along the fall line. The mountain is split into squares ramp_spacing metres across, and
+## each square may hold one (ramp_chance). They keep off the course, the lifts and pools.
+@export var ramps: bool = false
+@export var ramp_spacing: float = 120.0
+@export_range(0.0, 1.0) var ramp_chance: float = 0.3
+## Size of a ramp (metres): run-up length, width, and height at the lip. Each one is scaled
+## by 0.8 to 1.2.
+@export var ramp_length: float = 13.0
+@export var ramp_width: float = 9.0
+@export var ramp_height: float = 2.8
+
+@export_group("Crevices")
+## Crevices: deep, narrow cracks in the snow, running roughly across the slope. Ride round
+## them or jump over. The mountain is split into squares crevice_spacing metres across, and
+## each square may hold one (crevice_chance). They keep off trails, the course and lifts.
+@export var crevices: bool = false
+@export var crevice_spacing: float = 170.0
+@export_range(0.0, 1.0) var crevice_chance: float = 0.35
+## Size of a crevice (metres): length, width at the middle, depth. Each one is scaled by
+## 0.7 to 1.3 in length.
+@export var crevice_length: float = 45.0
+@export var crevice_width: float = 6.0
+@export var crevice_depth: float = 8.0
+## How far a crevice turns from straight across the slope (degrees, either way).
+@export_range(0.0, 80.0) var crevice_angle: float = 25.0
+
+@export_group("Rocks")
+## Rocks jutting out of the snow. Thick in rock fields (and on rock patches), the odd one
+## elsewhere. One possible rock per square of rock_spacing metres.
+@export var rocks: bool = false
+@export var rock_spacing: float = 9.0
+## Share of squares with a rock: outside rock fields, and inside them.
+@export_range(0.0, 1.0) var rock_chance: float = 0.01
+@export_range(0.0, 1.0) var rock_field_chance: float = 0.25
+## Metres across one rock field, and the share of the land they cover.
+@export var rock_field_scale: float = 600.0
+@export_range(0.0, 1.0) var rock_field_amount: float = 0.15
+## Rock size (metres across the middle, half of it), picked between these. The height is
+## 0.8 to 1.6 times that.
+@export var rock_size_min: float = 0.6
+@export var rock_size_max: float = 2.0
 
 @export_group("Cell overrides")
 @export var overrides: Array[DownhillTerrainCellOverride] = []
@@ -229,6 +283,12 @@ var _start_level := 0.0
 var _start_dir := Vector2(0.0, -1.0)
 var _lift_cache := {} # Vector2i -> PackedVector2Array (the lift in that square, or empty)
 var _lift_mutex := Mutex.new()
+var _rock_field := FastNoiseLite.new()
+var _feature_cache := {} # Vector3i(kind, gx, gz) -> Vector4 / Dictionary (see _ramp_in, _crevice_in)
+var _feature_mutex := Mutex.new()
+var _course_ramps: Array[Vector4] = [] # (x, z, dir x, dir z) of each course ramp's middle
+var _course_ramp_grid := {} # Vector2i (64 m squares) -> PackedInt32Array of course ramps
+const _FEATURE_GRID := 64.0
 var _pool_mutex := Mutex.new()
 
 
@@ -263,6 +323,7 @@ func prepare() -> void:
 	_setup(_rock, 10, 1.0 / rock_patch_scale, 3, FastNoiseLite.FRACTAL_FBM)
 	_setup(_rock_bumps, 11, 1.0 / 40.0, 3, FastNoiseLite.FRACTAL_RIDGED)
 	_setup(_trail_wobble, 12, 1.0 / maxf(trail_bend_length * 3.0, 1.0), 2, FastNoiseLite.FRACTAL_FBM)
+	_setup(_rock_field, 13, 1.0 / maxf(rock_field_scale, 1.0), 2, FastNoiseLite.FRACTAL_FBM)
 	_rough_lut = _bake(roughness_curve)
 	_slope = tan(deg_to_rad(tilt_degrees))
 	var heading := deg_to_rad(downhill_heading)
@@ -270,6 +331,7 @@ func prepare() -> void:
 	_make_waves()
 	_pool_cache.clear()
 	_lift_cache.clear()
+	_feature_cache.clear()
 	_make_course()
 	_cells.clear()
 	for o in overrides:
@@ -415,6 +477,7 @@ func height(x: float, z: float) -> float:
 			# mountain's slope, so it runs off the pad without a lip.
 			var t := rel.dot(_start_dir)
 			return lerpf(h, _start_level - _slope * maxf(t - half, 0.0), pad)
+	h += features(x, z).x
 	if groom > 0.0:
 		return h # nor on the piste
 	if pools and pool_chance > 0.0:
@@ -671,6 +734,8 @@ func _make_course() -> void:
 	_course_live = false
 	_course_pts = PackedVector2Array()
 	_course_grid.clear()
+	_course_ramps.clear()
+	_course_ramp_grid.clear()
 	if not course or course_length <= 0.0:
 		return
 	var a := TAU * _hash01(seed, 3, 901)
@@ -714,7 +779,7 @@ func _make_course() -> void:
 	_lift_c = _runout_from + _runout_dir * course_runout * 0.2 + other * (course_runout_width * 0.5 - 30.0)
 	_lift_d = _lift_c + (up + other * 0.3).normalized() * course_village_lift
 	# The grid: each segment goes in every square it might be the nearest piste for.
-	var pad := course_width * 0.5 + 34.0 + course_forest_band
+	var pad := course_width * 0.5 + 34.0 + course_forest_band + maxf(course_tree_margin, 0.0)
 	_course_box = Rect2(_course_pts[0], Vector2.ZERO)
 	for i in count - 1:
 		var p := _course_pts[i]
@@ -733,6 +798,7 @@ func _make_course() -> void:
 	_start_dir = downhill_direction(_course_pts[0].x, _course_pts[0].y)
 	var edge := _course_pts[0] + _start_dir * course_start_flat * 0.5
 	_start_level = _ground(edge.x, edge.y, along(edge.x, edge.y), course_groom)
+	_make_course_ramps()
 	print("[DownhillTerrain] course: %.0f m with a %.0f m run-out, %d points, lift %.0f m" % [
 		course_length, course_runout, _course_pts.size(), _lift_a.distance_to(_lift_b) if course_lift_offset != 0.0 else 0.0])
 
@@ -782,7 +848,7 @@ func lift_clear(x: float, z: float) -> bool:
 ## True where trees are kept off: trails, the course (piste, run-out, its lifts) and the cuts
 ## under the lifts across the mountain.
 func keep_clear(x: float, z: float) -> bool:
-	return on_trail(x, z) or (course and course_clear(x, z)) or lift_clear(x, z)
+	return on_trail(x, z) or (course and course_clear(x, z)) or lift_clear(x, z) or feature_clear(x, z)
 
 
 ## The lift across the mountain in one square of the Lifts grid: [bottom, top] (world x, z),
@@ -847,7 +913,7 @@ func lifts_near(x: float, z: float, radius: float) -> Array[Dictionary]:
 func course_clear(x: float, z: float) -> bool:
 	if not _course_live:
 		return false
-	if course_distance(x, z) < course_width * 0.5 + 3.0:
+	if course_distance(x, z) < course_width * 0.5 + maxf(course_tree_margin, 0.0):
 		return true
 	if lift_distance(x, z) < course_lift_width * 0.5:
 		return true
@@ -858,7 +924,7 @@ func course_clear(x: float, z: float) -> bool:
 func course_forest(x: float, z: float) -> float:
 	if not _course_live or course_forest_band <= 0.0:
 		return 0.0
-	var d := course_distance(x, z) - course_width * 0.5 - 3.0
+	var d := course_distance(x, z) - course_width * 0.5 - maxf(course_tree_margin, 0.0)
 	if d < 0.0 or d > course_forest_band:
 		return 0.0
 	return course_forest_density * (1.0 - smoothstep(course_forest_band * 0.7, course_forest_band, d))
@@ -905,6 +971,304 @@ func _runout_height(x: float, z: float) -> float:
 	if t < 0.0:
 		return _runout_level - t * _slope * 0.6
 	return _runout_level - t * 0.03
+
+
+# ---------------------------------------------------------------- ramps, crevices, rocks
+
+## Vector3(height added, ramp share, crevice share) at a world position: the snow ramps
+## lift the ground, the crevices cut it. The shares (0 to 1) are for colouring: packed snow on
+## a ramp, ice in a crevice. Safe on any thread after prepare().
+func features(x: float, z: float) -> Vector3:
+	var out := Vector3.ZERO
+	# The first test (is there one in this square at all?) is the hash written out here, as
+	# this runs for every height.
+	if ramps and ramp_chance > 0.0 and ramp_spacing > 0.0:
+		var sx := floori(x / ramp_spacing) * 7 + seed * 131
+		var h := (sx * 374761393 + floori(z / ramp_spacing) * 668265263 + 1301 * 1442695041) & 0xFFFFFFFF
+		h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+		h = h ^ (h >> 16)
+		if float(h & 0xFFFFFF) / 16777216.0 < ramp_chance:
+			var r := _ramp_near(x, z, (ramp_length * 0.6 + maxf(3.0, ramp_length * 0.2) + ramp_width * 0.6) * 1.2)
+			if r != Vector4.ZERO:
+				var v := _ramp_shape(x, z, r, 0.0)
+				out.x += v.x
+				out.y = maxf(out.y, v.y)
+	if _course_live and not _course_ramps.is_empty():
+		var list: PackedInt32Array = _course_ramp_grid.get(Vector2i(floori(x / _FEATURE_GRID), floori(z / _FEATURE_GRID)), PackedInt32Array())
+		for i in list:
+			var v := _ramp_shape(x, z, _course_ramps[i], 0.0)
+			out.x += v.x
+			out.y = maxf(out.y, v.y)
+	if crevices and crevice_chance > 0.0 and crevice_spacing > 0.0:
+		var sx := floori(x / crevice_spacing) * 7 + seed * 131
+		var h := (sx * 374761393 + floori(z / crevice_spacing) * 668265263 + 1401 * 1442695041) & 0xFFFFFFFF
+		h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+		h = h ^ (h >> 16)
+		if float(h & 0xFFFFFF) / 16777216.0 < crevice_chance:
+			var c := _crevice_near(x, z, crevice_length * 0.7 + crevice_width)
+			if c != Vector4.ZERO:
+				var v := _crevice_shape(x, z, c, 0.0)
+				out.x -= v.x
+				out.z = v.y
+	return out
+
+
+## 0 to 1: how much of a crevice is under a world position (1 = over the slot).
+func crevice_amount(x: float, z: float) -> float:
+	if not crevices or crevice_chance <= 0.0 or crevice_spacing <= 0.0:
+		return 0.0
+	var c := _crevice_near(x, z, crevice_length * 0.7 + crevice_width)
+	return 0.0 if c == Vector4.ZERO else _crevice_shape(x, z, c, 0.0).y
+
+
+## True on and round a ramp (its run-up, lip and landing) or a crevice (and its edges): no
+## trees or rocks there.
+func feature_clear(x: float, z: float) -> bool:
+	if ramps and ramp_chance > 0.0 and ramp_spacing > 0.0:
+		var r := _ramp_near(x, z, (ramp_length + 32.0) * 1.2 + ramp_width)
+		if r != Vector4.ZERO and _ramp_shape(x, z, r, 1.0).y > 0.0:
+			return true
+	if _course_live and not _course_ramps.is_empty():
+		var list: PackedInt32Array = _course_ramp_grid.get(Vector2i(floori(x / _FEATURE_GRID), floori(z / _FEATURE_GRID)), PackedInt32Array())
+		for i in list:
+			if _ramp_shape(x, z, _course_ramps[i], 1.0).y > 0.0:
+				return true
+	if crevices and crevice_chance > 0.0 and crevice_spacing > 0.0:
+		var c := _crevice_near(x, z, crevice_length * 0.7 + crevice_width + 6.0)
+		if c != Vector4.ZERO and _crevice_shape(x, z, c, 1.0).y > 0.0:
+			return true
+	return false
+
+
+## The ramp in the square round a world position, if it is within `reach` (metres): Vector4(start x,
+## start z, downhill x, downhill z) with the direction's length as the ramp's scale, or ZERO.
+func _ramp_near(x: float, z: float, reach: float) -> Vector4:
+	var gx := floori(x / ramp_spacing)
+	var gz := floori(z / ramp_spacing)
+	var sx := gx * 7 + seed * 131
+	if _hash01(sx, gz, 1301) >= ramp_chance:
+		return Vector4.ZERO
+	# Cheap test first: the ramp's middle from the hash, and its furthest reach.
+	var centre := (Vector2(gx, gz) + Vector2(0.3 + 0.4 * _hash01(sx, gz, 1302), 0.3 + 0.4 * _hash01(sx, gz, 1303))) * ramp_spacing
+	if absf(x - centre.x) > reach or absf(z - centre.y) > reach:
+		return Vector4.ZERO
+	var key := Vector3i(0, gx, gz)
+	_feature_mutex.lock()
+	var cached = _feature_cache.get(key)
+	_feature_mutex.unlock()
+	if cached != null:
+		return cached
+	var scale := 0.8 + 0.4 * _hash01(sx, gz, 1304)
+	var d := downhill_direction(centre.x, centre.y)
+	var start := centre - d * ramp_length * scale * 0.5
+	var r := Vector4(start.x, start.y, d.x * scale, d.y * scale)
+	if not _spot_ok(centre, ramp_length * scale + 30.0, false):
+		r = Vector4.ZERO
+	else:
+		# Only where the ground falls away at a good part of the slope, from the run-up to the
+		# landing, so there is speed going in and somewhere to land.
+		var lip := start + d * ramp_length * scale
+		for pair: Array in [[start - d * 12.0, start], [start, lip], [lip, lip + d * 30.0]]:
+			var a: Vector2 = pair[0]
+			var b: Vector2 = pair[1]
+			var fall := _ground(a.x, a.y, along(a.x, a.y)) - _ground(b.x, b.y, along(b.x, b.y))
+			if fall < 0.6 * _slope * a.distance_to(b):
+				r = Vector4.ZERO
+				break
+	_feature_mutex.lock()
+	_feature_cache[key] = r
+	_feature_mutex.unlock()
+	return r
+
+
+## One ramp's shape at a world position: Vector2(height added, share 0 to 1). `grow` > 0
+## widens it to its clear zone (a run-up before it, the landing after it).
+func _ramp_shape(x: float, z: float, r: Vector4, grow: float) -> Vector2:
+	var dv := Vector2(r.z, r.w)
+	var scale := dv.length()
+	var d := dv / scale
+	var rel := Vector2(x - r.x, z - r.y)
+	var t := rel.dot(d)
+	var length := ramp_length * scale
+	var drop := maxf(3.0, length * 0.2)
+	var half := ramp_width * scale * 0.5
+	var q := absf(rel.x * -d.y + rel.y * d.x)
+	if grow > 0.0:
+		return Vector2(0.0, 1.0 if t > -12.0 and t < length + 30.0 and q < half + 4.0 else 0.0)
+	if t < 0.0 or t > length + drop or q > half:
+		return Vector2.ZERO
+	var across := 1.0 - smoothstep(half - minf(2.5, half * 0.5), half, q)
+	var lift: float
+	var share := across
+	if t <= length:
+		var f := t / length
+		lift = pow(f, 2.5) # curves up, steepest at the lip
+		share *= smoothstep(0.0, 0.2, f)
+	else:
+		var e := (t - length) / drop
+		lift = 1.0 - e * e * (3.0 - 2.0 * e) # and drops away after it
+		share *= 1.0 - e
+	return Vector2(ramp_height * scale * lift * across, share)
+
+
+## The crevice in the square round a world position, if it is within `reach` (metres): Vector4(middle x,
+## middle z, along x, along z) with the direction's length as its scale, or ZERO.
+func _crevice_near(x: float, z: float, reach: float) -> Vector4:
+	var gx := floori(x / crevice_spacing)
+	var gz := floori(z / crevice_spacing)
+	var sx := gx * 7 + seed * 131
+	if _hash01(sx, gz, 1401) >= crevice_chance:
+		return Vector4.ZERO
+	var centre := (Vector2(gx, gz) + Vector2(0.3 + 0.4 * _hash01(sx, gz, 1402), 0.3 + 0.4 * _hash01(sx, gz, 1403))) * crevice_spacing
+	if absf(x - centre.x) > reach or absf(z - centre.y) > reach:
+		return Vector4.ZERO
+	var key := Vector3i(1, gx, gz)
+	_feature_mutex.lock()
+	var cached = _feature_cache.get(key)
+	_feature_mutex.unlock()
+	if cached != null:
+		return cached
+	var scale := 0.7 + 0.6 * _hash01(sx, gz, 1404)
+	var down := downhill_direction(centre.x, centre.y)
+	var a := Vector2(-down.y, down.x).rotated(deg_to_rad(crevice_angle) * (2.0 * _hash01(sx, gz, 1405) - 1.0))
+	var c := Vector4(centre.x, centre.y, a.x * scale, a.y * scale)
+	if not _spot_ok(centre, crevice_length * scale * 0.5 + 20.0, true):
+		c = Vector4.ZERO
+	else:
+		# Not across a trail either, so there is always a way down through the trees.
+		for k in 5:
+			var p := centre + a * crevice_length * scale * (float(k) / 4.0 - 0.5)
+			if trails and trail_distance(p.x, p.y) < trail_width * 0.5 + 10.0:
+				c = Vector4.ZERO
+				break
+	_feature_mutex.lock()
+	_feature_cache[key] = c
+	_feature_mutex.unlock()
+	return c
+
+
+## One crevice's shape at a world position: Vector2(depth cut, share 0 to 1). `grow` > 0
+## widens it to its edges (where trees and rocks keep off).
+func _crevice_shape(x: float, z: float, c: Vector4, grow: float) -> Vector2:
+	var av := Vector2(c.z, c.w)
+	var scale := av.length()
+	var a := av / scale
+	var rel := Vector2(x - c.x, z - c.y)
+	var length := crevice_length * scale
+	var t := rel.dot(a) / (length * 0.5)
+	if absf(t) >= 1.0:
+		return Vector2.ZERO
+	var taper := sqrt(1.0 - t * t)
+	var half := crevice_width * 0.5 * taper
+	var q := absf(rel.x * -a.y + rel.y * a.x)
+	if grow > 0.0:
+		return Vector2(0.0, 1.0 if q < half + 5.0 else 0.0)
+	if q > half * 1.2:
+		return Vector2.ZERO
+	var k := q / maxf(half, 0.01)
+	var cut := crevice_depth * sqrt(taper) * (1.0 - smoothstep(0.45, 1.0, k))
+	return Vector2(cut, 1.0 - smoothstep(0.85, 1.2, k))
+
+
+## True where a ramp or crevice may go: away from the start, the course, the lifts and pools.
+func _spot_ok(centre: Vector2, radius: float, _crevice: bool) -> bool:
+	if centre.length() < 120.0 + radius:
+		return false # the free-ride start
+	if _course_live:
+		if course_distance(centre.x, centre.y) < course_width * 0.5 + maxf(course_tree_margin, 0.0) + radius:
+			return false
+		if _runout_weight(centre.x, centre.y) > 0.0 or centre.distance_to(_course_pts[0]) < 150.0 + radius:
+			return false
+		if lift_distance(centre.x, centre.y) < course_lift_width + radius:
+			return false
+	if lifts and lift_spacing > 0.0:
+		for p: Vector2 in [centre, centre + Vector2(radius, 0.0), centre - Vector2(radius, 0.0), centre + Vector2(0.0, radius), centre - Vector2(0.0, radius)]:
+			if lift_clear(p.x, p.y):
+				return false
+	if pools and pool_chance > 0.0:
+		for p: Vector2 in [centre, centre + Vector2(radius, 0.0), centre - Vector2(radius, 0.0), centre + Vector2(0.0, radius), centre - Vector2(0.0, radius)]:
+			if not _pool_at(p.x, p.y).is_empty():
+				return false
+	return true
+
+
+## The course ramps: along the course every course_ramp_spacing metres, beside the line.
+func _make_course_ramps() -> void:
+	if course_ramp_spacing <= 0.0:
+		return
+	var side := signf(course_ramp_offset) if course_ramp_offset != 0.0 else 1.0
+	var dist := course_ramp_first
+	while dist < course_length - 80.0:
+		var i := int(dist / _COURSE_STEP)
+		if i + 2 >= _course_pts.size():
+			break
+		var d := (_course_pts[i + 2] - _course_pts[i]).normalized()
+		var across := Vector2(-d.y, d.x)
+		var centre := _course_pts[i] + across * absf(course_ramp_offset) * side
+		var start := centre - d * ramp_length * 0.5
+		var r := Vector4(start.x, start.y, d.x, d.y)
+		var n := _course_ramps.size()
+		_course_ramps.append(r)
+		var reach := ramp_length + 40.0
+		for gz in range(floori((centre.y - reach) / _FEATURE_GRID), floori((centre.y + reach) / _FEATURE_GRID) + 1):
+			for gx in range(floori((centre.x - reach) / _FEATURE_GRID), floori((centre.x + reach) / _FEATURE_GRID) + 1):
+				var key := Vector2i(gx, gz)
+				var list: PackedInt32Array = _course_ramp_grid.get(key, PackedInt32Array())
+				list.append(n)
+				_course_ramp_grid[key] = list
+		side = -side
+		dist += course_ramp_spacing
+
+
+## The course ramps' middles (world x, z), for a game to mark or aim at.
+func get_course_ramps() -> PackedVector2Array:
+	var out := PackedVector2Array()
+	for r in _course_ramps:
+		out.append(Vector2(r.x, r.y) + Vector2(r.z, r.w) * ramp_length * 0.5)
+	return out
+
+
+## The rock in one square of the rock grid: Vector4(world x, world z, size, height), or ZERO
+## for none. Size is about half its width; it stands about 0.6 of its height out of the snow.
+## Safe on any thread after prepare().
+func rock_in(gx: int, gz: int) -> Vector4:
+	if not rocks or rock_spacing <= 0.0:
+		return Vector4.ZERO
+	var sx := gx * 7 + seed * 131
+	var h := _hash01(sx, gz, 1501)
+	if h >= maxf(rock_chance, rock_field_chance):
+		return Vector4.ZERO
+	var wx := (float(gx) + 0.15 + 0.7 * _hash01(sx, gz, 1502)) * rock_spacing
+	var wz := (float(gz) + 0.15 + 0.7 * _hash01(sx, gz, 1503)) * rock_spacing
+	var start := 1.0 - rock_field_amount * 0.6
+	var field := smoothstep(start, start + 0.08, _rock_field.get_noise_2d(wx, wz) * 0.9 + 0.5) if rock_field_amount > 0.0 else 0.0
+	field = maxf(field, rock_patch(wx, wz) * 0.5)
+	if h >= lerpf(rock_chance, rock_field_chance, field):
+		return Vector4.ZERO
+	if wx * wx + wz * wz < 80.0 * 80.0:
+		return Vector4.ZERO # the free-ride start
+	if keep_clear(wx, wz) or ice_amount(wx, wz) > 0.0 or water_level(wx, wz) > -INF:
+		return Vector4.ZERO
+	var size := lerpf(rock_size_min, rock_size_max, pow(_hash01(sx, gz, 1504), 1.6)) * (1.0 + 0.3 * field)
+	return Vector4(wx, wz, size, size * (0.8 + 0.8 * _hash01(sx, gz, 1505)))
+
+
+## Rocks within `radius` of a world position: an Array of rock_in() values.
+func rocks_near(x: float, z: float, radius: float) -> Array[Vector4]:
+	var out: Array[Vector4] = []
+	if not rocks or rock_spacing <= 0.0:
+		return out
+	var reach := radius + rock_size_max * 1.3
+	for gz in range(floori((z - reach) / rock_spacing), floori((z + reach) / rock_spacing) + 1):
+		for gx in range(floori((x - reach) / rock_spacing), floori((x + reach) / rock_spacing) + 1):
+			var r := rock_in(gx, gz)
+			if r == Vector4.ZERO:
+				continue
+			var dx := r.x - x
+			var dz := r.y - z
+			if dx * dx + dz * dz <= (radius + r.z) * (radius + r.z):
+				out.append(r)
+	return out
 
 
 static func _segment_distance(p: Vector2, a: Vector2, b: Vector2) -> float:

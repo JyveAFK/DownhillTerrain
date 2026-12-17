@@ -121,6 +121,11 @@ swinging from side to side (`course_swing` metres, over `course_swing_length`), 
   second from the village up the other side (`course_village_lift` metres long, 0 = none).
 - The start is a flat pad (`course_start_flat` metres across, easing into the slope over
   50 m more), so a race can wait there before pushing off.
+- `course_tree_margin`: open snow between the piste's edge and the first trees (3 m by
+  default; SnowTime uses 10 m so its chase camera has room at the edge).
+- Ramps on the piste: `course_ramp_spacing` metres apart (0 = none), the first at
+  `course_ramp_first`, `course_ramp_offset` metres from the middle (the sides take turns).
+  `get_course_ramps()` gives their middles.
 - For a game: `get_course_points()` (world x, z every 8 m, start to end of the run-out),
   `get_course_finish_index()`, `get_lift_ends()`, `get_runout()`, `course_distance(x, z)`,
   `course_clear()`.
@@ -136,6 +141,30 @@ radius)` (each `{key, a, b}`, bottom first; the course's lifts are in it too) or
 `lift_in(square)`. `keep_clear(x, z)` is true wherever trees are kept off (trails, course,
 lifts).
 - `tools/course_map.gd` draws a course from above and prints its slope and any trees on it.
+
+## Ramps, crevices and rocks
+
+Three things you can ride into. Each is placed by squares on a fixed world grid (one
+possible per square, picked by hash), so any spot can be worked out on any thread.
+
+- **Ramps** (`ramps`): snow kickers set along the fall line, curving up to a lip
+  (`ramp_height`) over `ramp_length`, `ramp_width` wide, then dropping away. One per
+  `ramp_spacing` square by `ramp_chance`. Only where the ground falls away at a good part of
+  the slope before, along and after the ramp. Drawn as packed snow.
+- **Crevices** (`crevices`): deep, narrow cracks roughly across the slope (`crevice_length`,
+  `crevice_width`, `crevice_depth`, turned up to `crevice_angle`). One per `crevice_spacing`
+  square by `crevice_chance`. Ice inside on a snowy mountain. They keep off trails.
+- **Rocks** (`rocks`): rocks sticking out of the ground, drawn in cells up to
+  `rock_cell_size` (on the node; your own `rock_mesh` and `rock_material` there too). One
+  possible per `rock_spacing` square: `rock_chance` anywhere, `rock_field_chance` in rock
+  fields (`rock_field_scale`, `rock_field_amount`) and on rock patches. Sized
+  `rock_size_min` to `rock_size_max`.
+
+None go near the free-ride start, a course, lifts or pools, and trees keep off all three.
+Ramps and crevices change `height()`; rocks are meshes. For a game: `get_ramp(x, z)`,
+`get_crevice(x, z)` (0 to 1) and `get_rocks_near(x, z, radius)` (Vector4: x, z, size, height)
+on the node; `features(x, z)`, `crevice_amount`, `rocks_near`, `rock_in` and
+`feature_clear` on the settings.
 
 ## Floating origin
 
