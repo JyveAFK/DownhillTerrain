@@ -36,18 +36,7 @@ side converted.
 
 ## Files
 
-| File | Role |
-| --- | --- |
-| `addons/downhill_terrain/downhill_terrain_settings.gd` | The height recipe: slope, wander, ledges, rises, hills, rock relief, pools, overrides; `trend`, `along`, `downhill_direction`, `relief`, `water_level`, `pools_in`, `get_waves`. |
-| `addons/downhill_terrain/downhill_terrain.gd` | Streaming node (from NoiseTerrain). Changed: 3D floating origin, per-cell base height, ground cover (forest/rock), pool water meshes, collision, `shift_group`, queries. |
-| `addons/downhill_terrain/downhill_terrain_cell_override.gd` | As NoiseTerrain, but it replaces or adds to the hills, not the slope. |
-| `addons/downhill_terrain/downhill_terrain_atmosphere.gd` | Slope for the clouds, origin shifts to the clouds, depth haze, fog and sky matching. |
-| `addons/downhill_terrain/shaders/terrain.gdshader` | Grass/forest/rock from vertex colour (r moisture, g forest, b rock); no height bands, no cloud shadows. |
-| `addons/downhill_terrain/shaders/water.gdshader` | NoiseTerrain's water, used for the pool discs (`clear_depth` 5). |
-| `addons/downhill_terrain/shaders/tree*.gdshader*` | Unchanged from NoiseTerrain. |
-| `addons/downhill_terrain/clouds/` | WebSDFCloud copy, renamed `DownhillCloud*`. Added `cloud_tilt.gdshaderinc`, `set_slope()`, layers in the data and baker, a debug view 3 (scene distance) in the composite, and the MSAA warning. |
-| `demo/` | `demo.tscn` (built by `tools/build_demo.gd`), `fly_camera.gd` (F autopilot, B boulders), `hud.gd`. |
-| `tools/` | See the README. |
+See the [code map](CODEMAP.md).
 
 ## How the slope works (the key maths)
 
@@ -301,6 +290,59 @@ rocks and collision of 505 cells compared, grass, snowy and with a course).
   `max_jobs` 3 the cells build a little faster still, but leave less processor time for the game.
 - Checked: stream (with and without threads), cache, tree subset, tree pop, slide, snow and course
   tools. Not checked: a real GPU.
+
+## Fixes from NoisyTerrain and FloatingIslands, and a review (22 Dec 2026)
+
+The cells are unchanged: `cell_hash.gd` gives the same ground, trees, rocks, collision and water as
+before for 216 cells (grass, snow, course).
+
+From NoisyTerrain (#6, #7, #9, #10, #11, #15, #20) and FloatingIslands (#7):
+
+- **Edge stitching**, adapted: heights here are relative to each cell's base, and both ground shaders
+  share `edge_stitch.gdshaderinc`. Only the two edges on the outside of a cell's parent can meet a
+  coarser cell, so `_update_edge_drops()` checks just those.
+- **View priority, stand-ins, `is_ready_around()`, `stage_started`.** `_view_factor()` uses the smooth
+  slope instead of the true height, which is cheaper on the main thread.
+- **`target_fps`** (`DownhillTerrainPacer`) and one visibility update per frame instead of two.
+- **Time limit on adding cells.** A close cell takes 6-7 ms to add, nearly all of it collision, and
+  up to 6 were added in one frame. A round cut short by the limit goes on next frame: waiting out the
+  pacer's round as well left a slow machine with one cell every four frames.
+- **Ground colours from the trees** (grass only).
+
+Found in the review, not in the other two:
+
+- **Hidden cells were solid.** A cell waiting to be swapped in or out kept its collision under the
+  one shown, with a slightly different shape. `_update_collision()` makes collision follow what is
+  drawn; a hidden cell is only solid where nothing solid is shown.
+- **The sky's lighting was worked out again every frame.** The clouds and the atmosphere both wrote
+  the sky material's colours each frame, and any write does that, even of the same colour. They now
+  write only changes.
+- **Clouds faded right out were still raymarched.** They are now skipped.
+- **The lift, ramp and crevice caches grew for ever** on an endless slope. They are now cleared past
+  20,000 entries, like the pools'.
+- The ground shaders skip the close-up bump and ripple textures where they have faded to nothing.
+
+Not brought over, on purpose: the FADE and EASE cell swaps (options, off by default there; here
+the rocks, pools and collision would have to move with the ground too), and writing out every
+inferred type. The hedgerow fix doesn't apply: there is no `tree_moisture()` here.
+
+Measured on Godot 4.8, 2 cores, one builder, no GPU:
+
+| | Before | After |
+| --- | --- | --- |
+| Frames with doubled-up collision, riding at 120 m/s (`collision_test`) | 393 of 1500 | 0 |
+| Worst crack beside a coarser cell (`seam_test`) | 26.5 m | 0.000 m |
+| Ground 600 m ahead sharp, from a cold start (3 spots) | 8.9 to 11.8 s | 6.9 to 9.7 s |
+| Everything built | 8.9 to 11.8 s | 8.9 to 11.7 s |
+| Clouds faded out, per frame (software rendering) | 363 ms | 134 ms |
+| One visibility update | about 0.5 ms | about 1.2 ms |
+
+The last row is the cost of stitching and collision, once per frame at most, and only when cells
+change. Kept cells take more memory (stitching data): 70 MB instead of 51 MB on the 5 km trip in
+`cache_test`. Riding at 70 m/s, the worst frame fell slightly (15-19 ms to 14-15 ms), but adding one
+close cell still costs 6-7 ms: collision is what to improve next. Snow drawn before and after was the
+same picture. Every test in the README's list for cells, trees, collision and snow passes. Not checked: a
+real GPU, more than 2 cores, SnowTime itself.
 
 ## Known, not done
 

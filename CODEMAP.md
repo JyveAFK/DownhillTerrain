@@ -20,6 +20,7 @@ Where things are, so you can go straight to the right script. What every setting
 | --- | --- | --- |
 | `downhill_terrain_settings.gd` | The recipe: every height, and where each feature goes | Used by the node, tools and games |
 | `downhill_terrain.gd` | Cells, cache, trees, rocks, collision, floating origin, questions from a game | The settings, `impostor/`, `shaders/` |
+| `downhill_terrain_pacer.gd` | Decides how hard to build, from how long frames take (`target_fps`) | The node, once a frame |
 | `downhill_terrain_cell_override.gd` | Puts your own height map in one cell | Listed in the settings |
 | `downhill_terrain_atmosphere.gd` | Slope and origin shifts to the clouds; haze and sky colours | The node, the clouds, a WorldEnvironment |
 | `clouds/downhill_cloud_renderer.gd` | Draws the clouds; cloud questions from code | The cloud data and `clouds/shaders/` |
@@ -31,6 +32,7 @@ Where things are, so you can go straight to the right script. What every setting
 Shaders, in `shaders/`: `terrain.gdshader` (grass), `terrain_snow.gdshader` (snow), `rock.gdshader`,
 `water.gdshader`, and the trees: `tree.gdshader` (close), `tree_impostor.gdshader` and
 `tree_billboard.gdshader` (far), sharing `tree_fade.gdshaderinc` and `tree_fresh.gdshaderinc`.
+`edge_stitch.gdshaderinc` closes the cracks between cells of different detail, for both ground shaders.
 
 ## Demo and tools
 
@@ -49,6 +51,7 @@ Shaders, in `shaders/`: `terrain.gdshader` (grass), `terrain_snow.gdshader` (sno
 - Put anything you place in the world in the `downhill_shift` group, or listen for `origin_shifted`.
 - Clouds need MSAA off in Forward+ (use FXAA). The tree impostor classes have the same names as
   NoisyTerrain's, so the two addons can't share a project.
+- For a loading screen, use `stage_started`, `progress` and `is_ready_around()`.
 - [SnowTime](https://github.com/JyveAFK/SnowTime) uses a copy of this folder. Change it here first,
   then copy it over.
 
@@ -64,7 +67,14 @@ Shaders, in `shaders/`: `terrain.gdshader` (grass), `terrain_snow.gdshader` (sno
   settings' Snow group.
 - **Race course and lifts:** the Course and Lifts groups and `_make_course()` in the settings. Check
   with `tools/course_map.gd`.
-- **Holes, flicker or loading:** `_select()`, `_resolve()` and `_build()` in the node. Check with
-  `tools/stream_test.gd` and `tools/cache_test.gd`.
+- **Holes, flicker or loading order:** `_select()`, `_sort_queue()` and `_resolve()` in the node. Check
+  with `tools/stream_test.gd`, `tools/cache_test.gd` and `tools/view_priority_test.gd`.
+- **Cracks between cells:** `_build()` stores the edge moves and `_update_edge_drops()` picks one, for
+  `edge_stitch.gdshaderinc`. Check with `tools/seam_test.gd`.
+- **Collision:** `_update_collision()` in the node. Check with `tools/collision_test.gd`.
+- **Late frames while loading:** `downhill_terrain_pacer.gd`, and `_collect()` in the node. Check with
+  `tools/frame_rate_test.gd`.
+- **Speeding up `_build()` or the settings:** run `tools/cell_hash.gd` before and after; the
+  numbers must not change.
 - **Clouds:** settings in `downhill_cloud_data.gd` (bake again after), look in
   `clouds/shaders/cloud_march.gdshader`.

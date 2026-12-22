@@ -1150,6 +1150,7 @@ func _collect(show_now: bool) -> void:
 		return
 	var start := Time.get_ticks_usec()
 	var added := 0
+	var cut_short := false
 	while added < cells_per_frame:
 		_mutex.lock()
 		var r: Dictionary = _results.pop_front() if not _results.is_empty() else {}
@@ -1167,10 +1168,13 @@ func _collect(show_now: bool) -> void:
 		if not (_desired.has(key) or _base.has(key) or _stand_ins.has(key)):
 			_retire(key) # Arrived after it stopped being wanted: keep it for later.
 		if float(Time.get_ticks_usec() - start) >= main_thread_budget_ms * 1000.0:
+			cut_short = true
 			break
 	if added == 0:
 		return
-	_round_wait = _pacer.frames_per_round() - 1
+	# Easing off means fewer, fuller rounds. A round the time limit cut short goes on next frame
+	# instead, or a slow machine would only get one cell every few frames.
+	_round_wait = 0 if cut_short else _pacer.frames_per_round() - 1
 	if show_now:
 		_resolve()
 		_trim_cache(_select_at.x, _select_at.y, _select_at.z)

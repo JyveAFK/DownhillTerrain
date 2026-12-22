@@ -6,10 +6,11 @@ up and trees stay upright; only the overall trend is tilted, so hills come out l
 drops, occasional rises that climb and then fall away, grass, rock, forest and small pools.
 Clouds are volumetric and follow the slope down.
 
-Forked from NoiseTerrain (no shared files: both can sit in one project). The clouds are a
+Forked from NoisyTerrain (its own copy of every file, but the tree impostor classes have the same
+names, so the two addons can't sit in one project yet). The clouds are a
 modified copy of WebSDFCloud (MIT, see `addons/downhill_terrain/clouds/LICENSE`).
 
-Open the project and run `demo/demo.tscn`. Built in Godot 4.5.1 and tested there with software
+Open the project and run `demo/demo.tscn`. Made for Godot 4.8, tested with software
 rendering, mostly in Forward+; Compatibility was checked with a couple of views (terrain,
 pools, trees, haze, clouds). Everything is GDScript and shaders.
 
@@ -235,7 +236,19 @@ if MSAA is on under Forward+. `tools/cloud_depth_test.gd` checks it on your mach
 These work as in NoiseTerrain:
 
 - **Cells:** a quadtree of cells around the target (4096 m down to 128 m), built on worker
-  threads, swapped only when replacements are ready, with skirts over the cracks.
+  threads, swapped only when replacements are ready. Edges are stitched onto coarser neighbours,
+  so no cracks or skirt walls show between levels of detail.
+- **Build order:** the big cells first, then what the camera looks at (`view_priority`, 1 = by
+  distance only). On a first build, middle-sized stand-ins (`stand_in_levels`) let the ground ahead
+  sharpen long before everything is in.
+- **Frame rate:** `target_fps` (off, 30 or 60; default 60) builds fewer cells at once when
+  frames come late. `main_thread_budget_ms` limits the time spent adding finished cells each frame.
+  `get_builder_count()`, `get_max_builders()` and `get_late_frame_count()` report how it is doing.
+- **Loading screens:** `stage_started(step, total, title)` as each start-up stage begins (also in
+  `start_stage` and `start_stage_title`), `progress` while cells build, and
+  `is_ready_around(radius, ahead_radius)` once the ground near you is on screen at full detail.
+- **Ground under trees** takes its colour from the tree in use, unless you set a solid
+  `forest_floor_color`. Snow keeps `snow_forest_floor_color`.
 - **Cache:** kept cells are reused when you come back (`keep_distance_factor`,
   `cache_memory_mb`, `merge_margin`).
 - **Trees:** a fixed world grid with distance fades, models and baked cards, your own
@@ -262,6 +275,12 @@ To try Compatibility on desktop: `godot --rendering-method gl_compatibility --pa
 - `tools/stream_test.gd`: flies diagonally downhill, headless. Checks for holes and double
   draws, that heights stay the same across origin shifts, and that cells sit at the right
   height.
+- `tools/cell_hash.gd`: fingerprints built cells (grass, snow, course). Run it before and after a
+  change to prove the terrain is the same.
+- `tools/seam_test.gd`: cracks between cells of different detail, before and after stitching.
+- `tools/collision_test.gd`: collision matches the cells that are drawn.
+- `tools/view_priority_test.gd`: the ground ahead is built before the ground behind.
+- `tools/frame_rate_test.gd`: `target_fps`, on made-up frame times and in a flight.
 - `tools/cache_test.gd`: cache round trip, keep distance, hover flicker, collision on kept
   cells, and a floating origin that shifts downhill and back.
 - `tools/slide_test.gd`: drops blocks and balls and reports how far they slide

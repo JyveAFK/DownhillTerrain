@@ -58,6 +58,8 @@ func _run() -> void:
 	camera.set_process(false)
 	camera.set_process_unhandled_input(false)
 	terrain.max_jobs = 2
+	terrain.target_fps = 0 # Only the finished picture matters: load at full speed.
+	terrain.main_thread_budget_ms = 30.0
 	var custom := []
 	for a in args:
 		if a.begins_with("--view="):
