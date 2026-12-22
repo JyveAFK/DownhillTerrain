@@ -170,6 +170,9 @@ var _vc4TiltWaveArray: Array[Vector4] = []
 ## slope, so cloud bases tilt with the ground. Needs a bake with the cloud centre map.
 @export var bolLevelClouds: bool = true
 var _fltStepBase: float = 70.0
+# The sky colours last sent to resSkyMaterial (they are only sent again when they change).
+var _colSkySentArray: PackedColorArray = PackedColorArray()
+var _resSkySent: ProceduralSkyMaterial
 
 
 func _ready() -> void:
@@ -388,6 +391,13 @@ func _process(fltDelta: float) -> void:
 		_bolHistoryValid = false
 	if bolAutoFloatingOrigin:
 		_auto_shift_origin(nodActiveCamera)
+	# Faded right out: nothing to draw, so skip the raymarch (the sky still follows the sun).
+	var bolHidden := fltOpacity <= 0.0 and not _bolFading and _intFrame >= intFadeDelayFrames
+	_nodComposite.visible = not bolHidden
+	if bolHidden:
+		_apply_lighting(_resMarchMaterialArray[0])
+		_bolHistoryValid = false
+		return
 
 	var dicView := _compute_view(nodActiveCamera)
 	var vc2iWanted: Vector2i = dicView["vc2iSize"]
@@ -589,7 +599,12 @@ func _apply_lighting(resMaterial: ShaderMaterial) -> void:
 	resMaterial.set_shader_parameter("vc3AmbientBottom", Vector3(colAmbientBottom.r, colAmbientBottom.g, colAmbientBottom.b) * fltAmbient)
 	# Far clouds fade toward this colour, so it must darken at night too.
 	resMaterial.set_shader_parameter("vc3HorizonColor", Vector3(colHorizon.r, colHorizon.g, colHorizon.b) * lerpf(fltNightAmbient, 1.0, fltDaylight))
-	if resSkyMaterial != null:
+	# Only when the sun has changed them: any write to a sky material makes Godot work out the
+	# sky's lighting again, which is slow, even if the colour is the same.
+	var colSkyArray := PackedColorArray([colSkyTop, colHorizon])
+	if resSkyMaterial != null and (colSkyArray != _colSkySentArray or resSkyMaterial != _resSkySent):
+		_colSkySentArray = colSkyArray
+		_resSkySent = resSkyMaterial
 		resSkyMaterial.sky_top_color = colSkyTop
 		resSkyMaterial.sky_horizon_color = colHorizon
 		resSkyMaterial.ground_horizon_color = colHorizon

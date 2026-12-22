@@ -931,6 +931,8 @@ func lift_in(g: Vector2i) -> PackedVector2Array:
 		if not clash:
 			ends = PackedVector2Array([a, b])
 	_lift_mutex.lock()
+	if _lift_cache.size() > 20000: # The mountain is endless: don't remember all of it.
+		_lift_cache.clear()
 	_lift_cache[g] = ends
 	_lift_mutex.unlock()
 	return ends
@@ -1126,6 +1128,8 @@ func _ramp_near(x: float, z: float, reach: float) -> Vector4:
 				r = Vector4.ZERO
 				break
 	_feature_mutex.lock()
+	if _feature_cache.size() > 20000:
+		_feature_cache.clear()
 	_feature_cache[key] = r
 	_feature_mutex.unlock()
 	return r
@@ -1192,6 +1196,8 @@ func _crevice_near(x: float, z: float, reach: float) -> Vector4:
 				c = Vector4.ZERO
 				break
 	_feature_mutex.lock()
+	if _feature_cache.size() > 20000:
+		_feature_cache.clear()
 	_feature_cache[key] = c
 	_feature_mutex.unlock()
 	return c

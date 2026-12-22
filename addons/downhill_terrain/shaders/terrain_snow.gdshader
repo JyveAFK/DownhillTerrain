@@ -8,6 +8,7 @@ shader_type spatial;
 // with frost streaks.
 
 #include "tree_fade.gdshaderinc"
+#include "edge_stitch.gdshaderinc"
 
 uniform sampler2D detail_noise : repeat_enable, filter_linear_mipmap_anisotropic;
 uniform sampler2D detail_normal : repeat_enable, filter_linear_mipmap_anisotropic;
@@ -43,6 +44,7 @@ float hash12(vec2 p) {
 }
 
 void vertex() {
+	VERTEX.y += edge_stitch(UV.x, CUSTOM0);
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = MODEL_NORMAL_MATRIX * NORMAL;
 }
@@ -63,18 +65,25 @@ void fragment() {
 	// Soft drifts close to the camera (gentler than the grass bumps), then wind ripples:
 	// the same noise stretched long across the wind, at two sizes, fading out with distance.
 	float near = smoothstep(400.0, 20.0, dist);
-	vec3 bump = texture(detail_normal, xz / 24.0).rgb * 2.0 - 1.0;
-	vec2 wd = normalize(wind_direction);
-	vec2 wxz = vec2(dot(xz, wd), dot(xz, vec2(-wd.y, wd.x)));
-	vec3 ripple = texture(detail_normal, wxz * vec2(1.0 / 3.0, 1.0 / 7.5)).rgb * 2.0 - 1.0;
-	vec3 ripple_fine = texture(detail_normal, wxz * vec2(1.0 / 0.9, 1.0 / 2.0) + 0.37).rgb * 2.0 - 1.0;
+	// (Each fades to nothing before its textures are skipped, so the cut-off doesn't show.)
+	vec2 tilt = vec2(0.0);
+	float hollow = 0.0; // The low parts of the drifts (the bumps' own heights).
+	if (near > 0.0) {
+		vec3 bump = texture(detail_normal, xz / 24.0).rgb * 2.0 - 1.0;
+		tilt = bump.xy * 0.18 * near;
+		hollow = smoothstep(0.55, 0.25, texture(detail_noise, xz / 24.0).r);
+	}
 	float ripple_near = smoothstep(70.0, 4.0, dist) * ripple_strength;
-	vec2 r2 = ripple.x * wd + ripple.y * vec2(-wd.y, wd.x);
-	vec2 rf2 = ripple_fine.x * wd + ripple_fine.y * vec2(-wd.y, wd.x);
-	vec2 tilt = bump.xy * 0.18 * near + r2 * 0.16 * ripple_near + rf2 * 0.1 * ripple_near * smoothstep(30.0, 4.0, dist);
+	if (ripple_near > 0.0) {
+		vec2 wd = normalize(wind_direction);
+		vec2 wxz = vec2(dot(xz, wd), dot(xz, vec2(-wd.y, wd.x)));
+		vec3 ripple = texture(detail_normal, wxz * vec2(1.0 / 3.0, 1.0 / 7.5)).rgb * 2.0 - 1.0;
+		vec3 ripple_fine = texture(detail_normal, wxz * vec2(1.0 / 0.9, 1.0 / 2.0) + 0.37).rgb * 2.0 - 1.0;
+		vec2 r2 = ripple.x * wd + ripple.y * vec2(-wd.y, wd.x);
+		vec2 rf2 = ripple_fine.x * wd + ripple_fine.y * vec2(-wd.y, wd.x);
+		tilt += r2 * 0.16 * ripple_near + rf2 * 0.1 * ripple_near * smoothstep(30.0, 4.0, dist);
+	}
 	n = normalize(n + vec3(tilt.x, 0.0, tilt.y) * (1.0 - ice));
-	// The low parts of the drifts (the bumps' own heights): the hollows.
-	float hollow = smoothstep(0.55, 0.25, texture(detail_noise, xz / 24.0).r);
 
 	// Snow: fresh powder where it is "wet" (snowfall), packed and bluer where it is dry.
 	float fresh = smoothstep(0.25, 0.7, moist);

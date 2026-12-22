@@ -7,6 +7,7 @@ shader_type spatial;
 // takes on the canopy colour as the trees thin out with distance (see tree_fade.gdshaderinc).
 
 #include "tree_fade.gdshaderinc"
+#include "edge_stitch.gdshaderinc"
 
 uniform sampler2D detail_noise : repeat_enable, filter_linear_mipmap_anisotropic;
 uniform sampler2D detail_normal : repeat_enable, filter_linear_mipmap_anisotropic;
@@ -22,6 +23,7 @@ varying vec3 world_pos;
 varying vec3 world_normal;
 
 void vertex() {
+	VERTEX.y += edge_stitch(UV.x, CUSTOM0);
 	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	world_normal = MODEL_NORMAL_MATRIX * NORMAL;
 }
@@ -35,8 +37,11 @@ void fragment() {
 	float n_big = texture(detail_noise, xz / 1024.0).r;
 
 	// Fine bumps close to the camera.
-	vec3 bump = texture(detail_normal, xz / 32.0).rgb * 2.0 - 1.0;
-	n = normalize(n + vec3(bump.x, 0.0, bump.y) * 0.35 * smoothstep(500.0, 30.0, dist));
+	float near = smoothstep(500.0, 30.0, dist);
+	if (near > 0.0) { // (They fade to nothing first, so skipping the texture further out doesn't show.)
+		vec3 bump = texture(detail_normal, xz / 32.0).rgb * 2.0 - 1.0;
+		n = normalize(n + vec3(bump.x, 0.0, bump.y) * 0.35 * near);
+	}
 
 	float moist = COLOR.r + (n_big - 0.5) * 0.12;
 	float forest = COLOR.g;
