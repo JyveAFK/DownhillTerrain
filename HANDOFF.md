@@ -279,6 +279,29 @@ through the trees, with occasional splits and joins, as a faster route.
   sizes, close up), bluer hollows (`snow_shade_color` where the drift noise is low), glitter
   that faces its own way and flashes as the view moves, packed snow a little shinier.
 
+## Faster cell building (build 8, 22 Dec 2026)
+
+Ported from NoisyTerrain, then taken further. The cells are the same, byte for byte (meshes, trees,
+rocks and collision of 505 cells compared, grass, snowy and with a course).
+
+- **Builders** (`_build_waiting()`, `_handoff`): high-priority tasks that go straight on to the next
+  cell. Godot gives low-priority tasks only 30% of its worker threads (one on 4 cores), so
+  `max_jobs` above that did nothing.
+- **Each cell gets its own `thread_copy()` of the settings**, so threads don't fight over shared use
+  counts. The copy also keeps small caches of its own (trail lanes, lifts nearby) with no mutex.
+- **Fewer script calls.** Godot counts the users of the script itself on every call, which a copy
+  can't avoid: on the test machine 2 threads calling a small function took 4 times as long as
+  one. So the calls made for every point are written out in `height()`, `_ground()` and `_build()`:
+  `along()`, `moisture()`, `rock_patch()`, the pool hash and the tree-square hash. **Change one of
+  those and change its written-out copy too.**
+- **Trees:** the hash roll is tested before the height look-ups.
+- `_new_mesh()` makes meshes one at a time: with no display Godot's stand-in renderer mixes up
+  meshes that two threads make at once (errors in the headless tests, not in a real renderer).
+- SnowTime, headless, 4 cores, 2 builders: title 4.4 s to 3.6 s, full view 17.2 s to 13.4 s. With
+  `max_jobs` 3 the cells build a little faster still, but leave less processor time for the game.
+- Checked: stream (with and without threads), cache, tree subset, tree pop, slide, snow and course
+  tools. Not checked: a real GPU.
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run

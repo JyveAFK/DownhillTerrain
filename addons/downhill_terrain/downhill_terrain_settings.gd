@@ -290,6 +290,9 @@ var _course_ramps: Array[Vector4] = [] # (x, z, dir x, dir z) of each course ram
 var _course_ramp_grid := {} # Vector2i (64 m squares) -> PackedInt32Array of course ramps
 const _FEATURE_GRID := 64.0
 var _pool_mutex := Mutex.new()
+var _private := false # True in a thread_copy(): one thread's own, so it can use the caches below.
+var _lane_cache := {} # Trail lane -> PackedFloat64Array [phase a, phase b, length a, length b]
+var _lift_near_cache := {} # Vector2i -> PackedVector2Array: ends of the lifts in the 3 x 3 squares round it
 
 
 ## Fills in any missing curves with sensible defaults.
@@ -358,6 +361,26 @@ func prepare() -> void:
 	_prepared = true
 
 
+## A copy for one thread to use alone, after prepare(). Godot counts the users of an object, a
+## noise or an array on every script call, and threads sharing them queue up to change those
+## counts. Cheap next to building a cell, so a fresh one is made for each cell and never goes
+## out of date. Noises and arrays are duplicated; the caches with a mutex stay shared, and the
+## ones without (trail lanes, lifts nearby) start empty.
+func thread_copy() -> DownhillTerrainSettings:
+	var copy: DownhillTerrainSettings = get_script().new()
+	for property: Dictionary in get_property_list():
+		if not (property.usage & PROPERTY_USAGE_SCRIPT_VARIABLE):
+			continue
+		var value: Variant = get(property.name)
+		if value is FastNoiseLite or value is PackedFloat32Array or value is PackedVector2Array or value is Array:
+			value = value.duplicate()
+		copy.set(property.name, value)
+	copy._private = true
+	copy._lane_cache = {}
+	copy._lift_near_cache = {}
+	return copy
+
+
 func _setup(n: FastNoiseLite, offset: int, frequency: float, octaves: int, fractal: int) -> void:
 	n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	n.seed = seed * 31 + offset * 1013
@@ -372,14 +395,6 @@ func _bake(c: Curve) -> PackedFloat32Array:
 	for i in _LUT:
 		a[i] = c.sample(float(i) / float(_LUT - 1))
 	return a
-
-
-static func _lut(a: PackedFloat32Array, t: float) -> float:
-	var f := clampf(t, 0.0, 1.0) * float(_LUT - 1)
-	var i := int(f)
-	if i >= _LUT - 1:
-		return a[_LUT - 1]
-	return lerpf(a[i], a[i + 1], f - float(i))
 
 
 ## The wander: three slow sine waves added to the distance along the slope. Their directions
@@ -457,7 +472,12 @@ func rock_patch(x: float, z: float) -> float:
 
 ## Ground height in metres at a world position. Safe on any thread after prepare().
 func height(x: float, z: float) -> float:
-	var u := along(x, z)
+	# This and _ground() run for every point of every cell, so the small steps (along(), the
+	# pool hash, the roughness look-up, rock_patch()) are written out in them: script calls are
+	# slow, more so with several threads making them at once.
+	var u := x * _dir.x + z * _dir.y
+	for w in _waves:
+		u += w.w * sin(w.x * x + w.y * z + w.z)
 	var groom := 0.0
 	var runout := 0.0
 	if _course_live:
@@ -481,6 +501,11 @@ func height(x: float, z: float) -> float:
 	if groom > 0.0:
 		return h # nor on the piste
 	if pools and pool_chance > 0.0:
+		var n := (floori(x / pool_spacing) * 374761393 + floori(z / pool_spacing) * 668265263 + 501 * 1442695041) & 0xFFFFFFFF
+		n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
+		n = n ^ (n >> 16)
+		if float(n & 0xFFFFFF) / 16777216.0 >= pool_chance:
+			return h # no pool in this square
 		var p := _pool_at(x, z)
 		if not p.is_empty():
 			h = _cut_pool(h, x, z, p)
@@ -501,16 +526,30 @@ func trail_distance(x: float, z: float) -> float:
 	var best := INF
 	for k in range(lane - 1, lane + 2):
 		var mid := (float(k) + 0.5) * trail_spacing
-		var a := _hash01(k, 0, 701) * TAU
-		var b := _hash01(k, 0, 702) * TAU
-		var len_a := trail_bend_length * lerpf(0.8, 1.25, _hash01(k, 0, 703))
-		var len_b := trail_bend_length * lerpf(0.55, 0.9, _hash01(k, 0, 704))
+		var shape: PackedFloat64Array
+		if _private and _lane_cache.has(k):
+			shape = _lane_cache[k]
+		else:
+			shape = _lane_shape(k)
+			if _private:
+				_lane_cache[k] = shape
+		var a := shape[0]
+		var b := shape[1]
+		var len_a := shape[2]
+		var len_b := shape[3]
 		var path_a := mid + trail_swing * sin(u / len_a + a)
 		# The second path: the same lane, winding to a different beat, so it crosses the first
 		# (a join) and swings away from it again (a split). With no split it is the first path.
 		var path_b := mid + trail_swing * lerpf(sin(u / len_a + a), sin(u / len_b + b), trail_split)
 		best = minf(best, minf(absf(v - path_a), absf(v - path_b)))
 	return best
+
+
+## The bends of one trail lane: the phases and lengths of its two paths.
+func _lane_shape(k: int) -> PackedFloat64Array:
+	return PackedFloat64Array([_hash01(k, 0, 701) * TAU, _hash01(k, 0, 702) * TAU,
+			trail_bend_length * lerpf(0.8, 1.25, _hash01(k, 0, 703)),
+			trail_bend_length * lerpf(0.55, 0.9, _hash01(k, 0, 704))])
 
 
 ## True where a trail runs (no trees there).
@@ -606,13 +645,16 @@ func _ground(x: float, z: float, u: float, groom := 0.0) -> float:
 			h += strength * rise_height * lift * keep
 	# Hills.
 	var b := _biome.get_noise_2d(x, z) * 0.9 + 0.5
-	var rough := _lut(_rough_lut, b)
+	var at := clampf(b, 0.0, 1.0) * float(_LUT - 1)
+	var i := int(at)
+	var rough := _rough_lut[_LUT - 1] if i >= _LUT - 1 else lerpf(_rough_lut[i], _rough_lut[i + 1], at - float(i))
 	var d := _detail.get_noise_2d(x, z)
 	var r := _ridge.get_noise_2d(x, z) * 0.5 + 0.5
 	var hills := rough * detail_height * (d * 0.5 + ridge_amount * (r * r - 0.3)) + d * 10.0 * keep
 	# Rock patches: rough, broken ground.
-	if rock_patch_relief > 0.0:
-		var patch := rock_patch(x, z)
+	if rock_patch_relief > 0.0 and rock_patch_amount > 0.0:
+		var from := 1.0 - rock_patch_amount * 0.6
+		var patch := smoothstep(from, from + 0.08, _rock.get_noise_2d(x, z) * 0.9 + 0.5)
 		if patch > 0.0:
 			hills += patch * rock_patch_relief * (_rock_bumps.get_noise_2d(x, z) * 0.5 + 0.5) * keep
 	if not _cells.is_empty():
@@ -837,11 +879,19 @@ func lift_clear(x: float, z: float) -> bool:
 	var gx := floori(x / lift_spacing)
 	var gz := floori(z / lift_spacing)
 	var p := Vector2(x, z)
-	for dz in range(-1, 2):
-		for dx in range(-1, 2):
-			var ends := lift_in(Vector2i(gx + dx, gz + dz))
-			if ends.size() == 2 and _segment_distance(p, ends[0], ends[1]) < lift_width * 0.5:
-				return true
+	var square := Vector2i(gx, gz)
+	var near: PackedVector2Array
+	if _private and _lift_near_cache.has(square):
+		near = _lift_near_cache[square]
+	else:
+		for dz in range(-1, 2):
+			for dx in range(-1, 2):
+				near.append_array(lift_in(Vector2i(gx + dx, gz + dz))) # two ends, or none
+		if _private:
+			_lift_near_cache[square] = near
+	for i in range(0, near.size(), 2):
+		if _segment_distance(p, near[i], near[i + 1]) < lift_width * 0.5:
+			return true
 	return false
 
 
