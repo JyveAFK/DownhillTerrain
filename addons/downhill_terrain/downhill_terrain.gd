@@ -16,6 +16,10 @@ extends Node3D
 signal origin_shifted(offset: Vector3)
 ## Sent as cells finish building: done and total for the current batch.
 signal progress(done: int, total: int)
+## Sent as each start-up stage begins (1 to 3 of 3), with a short name for a loading screen:
+## preparing the terrain, preparing the trees, then building the world (streaming cells).
+## A frame is drawn after each, so a loading screen can show it before the work starts.
+signal stage_started(step: int, total: int, title: String)
 
 @export var settings: DownhillTerrainSettings
 ## The node the terrain follows. Leave empty to follow the current camera.
@@ -50,13 +54,19 @@ signal progress(done: int, total: int)
 ## Build cells on worker threads. Switched off by itself where threads are not available
 ## (web exports without thread support); cells are then built on the main thread within the budget below.
 @export var use_threads: bool = true
-## Without threads: milliseconds per frame spent building cells. Lower = smoother, slower to fill in.
+## Milliseconds per frame spent adding finished cells to the scene (at least one goes in, however
+## long it takes) and, without threads, the same again building them. Lower = smoother, slower to fill in.
 @export_range(1.0, 30.0) var main_thread_budget_ms: float = 5.0
 
 @export_group("Streaming")
-## Cells built at the same time. 0 = pick from the processor count.
+## The frame rate to protect while cells build. When frames come late, fewer cells are built at
+## once and finished ones are added less often; it speeds up again when there is room. The big
+## cells always come first, so only detail arrives later. OFF = always build at full speed.
+## This does not cap the frame rate: for a steady 30, also set Engine.max_fps to 30.
+@export_enum("Off:0", "30 fps:30", "60 fps:60") var target_fps: int = 60
+## Most cells built at the same time. 0 = pick from the processor count.
 @export var max_jobs: int = 0
-## Finished cells added to the scene per frame.
+## Most finished cells added to the scene per frame (fewer once main_thread_budget_ms is spent).
 @export_range(1, 32) var cells_per_frame: int = 6
 ## Print a progress line for every streaming batch, not only the big ones.
 @export var log_all_batches: bool = false
@@ -79,6 +89,19 @@ signal progress(done: int, total: int)
 ## Node3D nodes in this group are moved back with the world when the origin shifts (boulders,
 ## props, anything placed in the world that is not a child of the terrain).
 @export var shift_group: StringName = &"downhill_shift"
+## Build cells in front of the camera first. Once the big safety-net cells are done, a cell
+## straight ahead counts as this many times closer than it is, one beside the view as its
+## true distance, and one behind as view_priority times further. 1 = distance only.
+@export_range(1.0, 8.0) var view_priority: float = 3.0
+## Re-order the waiting cells when the camera turns this many degrees, even standing still.
+@export_range(5.0, 90.0) var view_resort_degrees: float = 15.0
+## Stand-in cells for a first build. A big cell only switches over to its smaller cells
+## once every one of them is ready (so there are never gaps), and on a first build (start-up,
+## or a big cell you have not been near) that means waiting for the whole big cell. So it
+## first builds a middle-sized stand-in this many levels above the finest cells (a few of
+## them, quickly), after the big cells; the ground under and ahead of you then sharpens
+## stand-in by stand-in, nearest first, and works outwards. 0 = no stand-ins.
+@export_range(0, 4) var stand_in_levels: int = 1
 
 @export_group("Pools")
 ## Draw the water in pools (the hollows are cut into the ground either way).
@@ -123,8 +146,10 @@ signal progress(done: int, total: int)
 ## many levels finer. 1 = twice as far before trees thin (about 4x the trees in mid-range
 ## cells, more building work); 0 = thin as soon as the cells allow. The LIGHT profile uses 0.
 @export_range(0, 2) var tree_detail_boost: int = 1
-## Ground colour under trees, also the colour trees start from as they fade in.
-@export var forest_floor_color: Color = Color(0.14, 0.18, 0.08)
+## Ground colour under trees, also the colour trees start from as they fade in. Left fully
+## transparent (the default) it is read from the tree in use: darker green under green trees,
+## brown under bare ones. Set a solid colour to choose your own.
+@export var forest_floor_color: Color = Color(0.0, 0.0, 0.0, 0.0)
 ## The same on a snowy mountain (DownhillTerrainSettings.snowy): shaded snow under the trees.
 @export var snow_forest_floor_color: Color = Color(0.66, 0.72, 0.8)
 ## How much distant trees grow to make up for being fewer (0 = all the same size).
@@ -170,11 +195,14 @@ enum ImpostorLayout { OFF, FULL_QUAD, TIGHT_QUAD, BANDS, TRIANGLES }
 enum TreePreset { CONIFER, PALM, BROADLEAF, TALL_PINE }
 enum TreeDraw { MODELS_THEN_CARDS, MODELS_ONLY, CARDS_ONLY }
 
+const _MAX_EDGE_DROP := 4 # Edges are stitched to neighbours up to this many levels coarser.
 const _SHADERS := "res://addons/downhill_terrain/shaders/"
 
 var _nodes := {} # Vector3i(lod, x, z) -> MeshInstance3D, built and in the scene
 var _desired := {} # Vector3i -> distance, the cells we want on screen
 var _base := {} # Every big cell in range. These are always built and kept as a safety net.
+var _stand_ins := {} # Vector3i -> distance: middle-sized cells covering a first build (stand_in_levels).
+var _stand_in_roots := {} # The big cells those are in.
 var _active := {} # Big cells currently shown as a stand-in because finer cells are late.
 var _cache := {} # Vector3i -> MeshInstance3D: built cells no longer wanted, kept hidden for reuse.
 var _cache_bytes := 0
@@ -182,9 +210,18 @@ var _was_split := {} # Cells split on the last selection (for the merge margin).
 var _build_count := 0
 var _select_at := Vector3.ZERO # World x, z and altitude term of the last selection.
 var _queue: Array[Vector3i] = []
+var _view_at: Array = [Vector3.ZERO, Vector3.ZERO] # Camera position and direction at the last sort.
 var _running := {} # Cells handed to the builders and not collected yet.
 var _handoff: Array[Vector3i] = [] # The ones no builder has picked up yet, most urgent first (_mutex).
 var _tasks: Array[int] = [] # WorkerThreadPool ids of the builders at work.
+var _builders := 0 # Builders at work and how many may be: the extra ones stop after their cell (_mutex).
+var _builders_allowed := 1
+var _pacer := DownhillTerrainPacer.new()
+var _frame_at := 0 # When the last frame started, in microseconds.
+var _was_building := false
+var _outline_built := false # Every big cell of the first build is in: pacing starts.
+var _display_fps := 0.0
+var _round_wait := 0 # Frames until finished cells are added again.
 var _results: Array = []
 var _mutex := Mutex.new()
 var _mesh_mutex := Mutex.new() # See _new_mesh().
@@ -201,6 +238,7 @@ var _batch_start := 0
 var _batch_logged := -1
 var _tree_model: Mesh
 var _tree_card: Mesh
+var _tree_ground := {} # Ground colours read from the tree (ImpostorTestTrees.ground_colours()).
 var _tree_card_material: ShaderMaterial
 var _tree_impostor: TreeImpostor
 var _tree_materials: Array[ShaderMaterial] = [] # Card and every model surface: all get the fade values.
@@ -212,6 +250,10 @@ var _tree_fade := {} # Distances shared with the tree shaders; see _setup_tree_f
 var _lod_altitude := 0.0
 var _clock := 0.0 # Seconds, shared with the tree shaders for fade-ins.
 var _closing := false
+## The start-up stage under way (1 to 3, as in stage_started; 0 before it starts) and its
+## name, for a loading screen that connects after it was sent.
+var start_stage := 0
+var start_stage_title := ""
 
 
 func _ready() -> void:
@@ -240,12 +282,15 @@ func start() -> void:
 		"light" if light else "full",
 		"worker threads" if use_threads else "main thread, %.0f ms per frame" % main_thread_budget_ms])
 	print("[DownhillTerrain] stage 1/3: preparing noise, curves and override cells")
+	await _begin_stage(1, "Preparing the terrain")
 	await settings.prepare()
 	print("[DownhillTerrain] stage 2/3: materials and tree meshes")
+	await _begin_stage(2, "Preparing the trees")
 	_make_materials()
 	_indices = _make_indices(cell_resolution)
 	var source := tree_mesh if tree_mesh != null else ImpostorTestTrees.preset(int(tree_preset), settings.snowy)
 	_tree_model = _prepare_tree_model(source)
+	_tree_ground = ImpostorTestTrees.ground_colours(source)
 	_tree_card = _make_tree_card()
 	await _bake_tree_card(source)
 	await _bake_tree_impostor(source)
@@ -263,7 +308,20 @@ func start() -> void:
 	print("[DownhillTerrain] stage 3/3: streaming cells (smallest cell %.0f m, view %.1f km, slope %.1f degrees%s)" % [
 		settings.cell_size / float(1 << max_lod), view_cells * settings.cell_size / 1000.0, settings.tilt_degrees,
 		", wander %.0f degrees" % settings.wander_degrees if settings.wander_degrees > 0.0 else ""])
+	await _begin_stage(3, "Building the world")
 	_started = true
+
+
+## Tells a loading screen which stage is next, then waits a frame so it is drawn before the
+## (blocking) work of that stage starts.
+func _begin_stage(step: int, title: String) -> void:
+	start_stage = step
+	start_stage_title = title
+	stage_started.emit(step, 3, title)
+	if is_inside_tree():
+		# Two, so a whole frame (with its drawing) comes between, wherever this started.
+		await get_tree().process_frame
+		await get_tree().process_frame
 
 
 func _exit_tree() -> void:
@@ -399,7 +457,6 @@ func get_origin() -> Vector3:
 	return Vector3(_origin_x, _origin_y, _origin_z)
 
 
-## True once set-up is done: heights, the slope and the origin can be queried.
 ## Change how many of the biggest cells are drawn round the target (view_cells) while
 ## running: the cells are picked again at once. Small for a quick start, then widen it.
 func set_view_cells(count: int) -> void:
@@ -413,6 +470,7 @@ func set_view_radius(radius: float) -> void:
 	_last_select = Vector3(INF, INF, INF)
 
 
+## True once set-up is done: heights, the slope and the origin can be queried.
 func is_ready() -> bool:
 	return _started
 
@@ -470,12 +528,52 @@ func get_pending_count() -> int:
 	return _queue.size() + _running.size()
 
 
+## True once there are no holes anywhere in view (every big cell is built), the cells within
+## radius metres of the target are on screen at full detail, and so are the cells within
+## ahead_radius metres in front of the camera. Good for hiding the world behind a loading
+## screen until it looks right, without waiting for every far cell or the ones behind you.
+func is_ready_around(radius: float, ahead_radius := 0.0) -> bool:
+	if _last_select.x == INF:
+		return false
+	for key in _base:
+		if not _nodes.has(key):
+			return false
+	if ahead_radius > 0.0:
+		_view_at = _view()
+	for key in _desired:
+		# Built is not enough: a big cell keeps covering its smaller cells until all of them
+		# are ready, so wait until these are actually on screen.
+		if _nodes.has(key) and _nodes[key].visible:
+			continue
+		var d: float = _desired[key]
+		if d < radius or (d < ahead_radius and _view_factor(key) < 1.0):
+			return false
+	return true
+
+
+## How many cells may be built at the same time right now (see target_fps), and at most.
+func get_builder_count() -> int:
+	return _pacer.builders(get_max_builders())
+
+
+func get_max_builders() -> int:
+	if not use_threads:
+		return 1
+	return max_jobs if max_jobs > 0 else clampi(OS.get_processor_count() - 2, 1, 6)
+
+
+## Frames that came late for target_fps while cells were building, since start-up.
+func get_late_frame_count() -> int:
+	return _pacer.late_frames
+
+
 # ---------------------------------------------------------------- per frame
 
 func _process(delta: float) -> void:
 	if not _started:
 		return
 	_clock += delta
+	_pace()
 	var follow := target if target != null else get_viewport().get_camera_3d()
 	if follow == null:
 		return
@@ -491,9 +589,43 @@ func _process(delta: float) -> void:
 	var smallest := settings.cell_size / float(1 << max_lod)
 	if p.distance_to(_last_select) > smallest * 0.35:
 		_last_select = p
+		# Add finished cells first: _select() then works out what to show once for both.
+		_collect(false)
 		_select(p.x + _origin_x, p.y + _origin_y, p.z + _origin_z)
-	_start_jobs()
-	_collect()
+		_start_jobs()
+	else:
+		if _queue.size() > 1 and _view_turned():
+			_sort_queue()
+		_start_jobs()
+		_collect(true)
+
+
+## Measures the last frame and sets how hard to work in this one (see DownhillTerrainPacer).
+func _pace() -> void:
+	# The real clock: delta is smoothed by Godot, which hides late frames.
+	var now := Time.get_ticks_usec()
+	var frame_ms := float(now - _frame_at) / 1000.0
+	var first := _frame_at == 0
+	_frame_at = now
+	_pacer.target_fps = target_fps
+	if first or Engine.get_process_frames() % 120 == 0:
+		_display_fps = _find_display_fps()
+	# The first big cells go at full speed: there is nothing to look at until they are in.
+	if not _outline_built:
+		_outline_built = not _base.is_empty() and _nodes.has_all(_base.keys())
+	elif not first:
+		_pacer.update(frame_ms, _was_building, _display_fps)
+	_was_building = is_loading()
+
+
+## The most frames per second the frame cap and the screen allow (0 = no limit).
+func _find_display_fps() -> float:
+	var most := float(Engine.max_fps)
+	if DisplayServer.get_name() != "headless" and DisplayServer.window_get_vsync_mode() != DisplayServer.VSYNC_DISABLED:
+		var screen := DisplayServer.screen_get_refresh_rate()
+		if screen > 0.0:
+			most = minf(most, screen) if most > 0.0 else screen
+	return most
 
 
 func _shift_origin(follow: Node3D) -> void:
@@ -548,17 +680,19 @@ func _select(wx: float, wy: float, wz: float) -> void:
 				_visit(0, cx + dx, cz + dz, wx, wz, altitude, split_now)
 	_was_split = split_now
 	_select_at = Vector3(wx, wz, altitude)
+	_pick_stand_ins(wx, wz, altitude)
 	_reuse_cached()
 	_queue.clear()
 	for key in _desired:
 		if not _nodes.has(key) and not _running.has(key):
 			_queue.append(key)
+	for key in _stand_ins:
+		if not _nodes.has(key) and not _running.has(key):
+			_queue.append(key)
 	for key in _base:
 		if not _desired.has(key) and not _nodes.has(key) and not _running.has(key):
 			_queue.append(key)
-	# Most urgent last, so pop_back() hands it out. Big cells always go first (they are the
-	# safety net); after that, urgency is distance measured in cell widths.
-	_queue.sort_custom(func(a: Vector3i, b: Vector3i) -> bool: return _urgency(a) > _urgency(b))
+	_sort_queue()
 	var waiting := _queue.size() + _running.size()
 	if waiting > 0:
 		if _batch_done >= _batch_total:
@@ -568,6 +702,32 @@ func _select(wx: float, wy: float, wz: float) -> void:
 		_batch_total = _batch_done + waiting
 	_resolve()
 	_trim_cache(wx, wz, altitude)
+
+
+## Stand-ins for finer cells still to come in big cells being built for the first time (no
+## smaller cell of theirs on hand to stand in instead): their ancestor at the stand-in level.
+func _pick_stand_ins(wx: float, wz: float, altitude: float) -> void:
+	var old: Dictionary = _stand_ins
+	_stand_ins = {}
+	_stand_in_roots = {}
+	var level: int = _stand_in_level()
+	if level <= 0:
+		return
+	var worked: Dictionary = {} # Big cells that already have smaller cells (other than stand-ins) built.
+	for key: Vector3i in _nodes:
+		if key.x > 0 and not old.has(key):
+			worked[_root_of(key)] = true
+	for key: Vector3i in _desired:
+		if key.x <= level or _nodes.has(key):
+			continue
+		var k: Vector3i = key
+		while k.x > level:
+			k = _parent(k)
+		# Keep the stand-ins already chosen while their cells are still coming; add new ones
+		# only in big cells being built for the first time.
+		if not _stand_ins.has(k) and (old.has(k) or not worked.has(_root_of(key))):
+			_stand_ins[k] = _cell_distance(k, wx, wz, altitude)
+			_stand_in_roots[_root_of(k)] = true
 
 
 func _visit(lod: int, x: int, z: int, wx: float, wz: float, altitude: float, split_now: Dictionary) -> void:
@@ -597,12 +757,11 @@ func _cell_distance(key: Vector3i, wx: float, wz: float, altitude: float) -> flo
 # ---------------------------------------------------------------- the cell cache
 
 ## Brings kept cells that are wanted again back into play (still hidden: _resolve shows them
-## when it is their turn). Their trees fade in as for a newly built cell, and their collision
-## is switched back on.
+## when it is their turn). Their trees fade in as for a newly built cell.
 func _reuse_cached() -> void:
 	if _cache.is_empty():
 		return
-	for wanted in [_desired, _base]:
+	for wanted in [_desired, _base, _stand_ins]:
 		for key in wanted:
 			if _nodes.has(key) or not _cache.has(key):
 				continue
@@ -611,8 +770,7 @@ func _reuse_cached() -> void:
 			_cache_bytes -= int(cell.get_meta("bytes", 0))
 			if cell.get_meta("has_trees", false):
 				cell.set_meta("fresh_rank", _fresh_rank(key))
-			_set_collision(cell, true)
-			_nodes[key] = cell
+			_nodes[key] = cell # (_resolve() switches its collision back on.)
 
 
 ## Hides a cell that is no longer wanted, switches off its collision and keeps it for reuse.
@@ -630,9 +788,41 @@ func _retire(key: Vector3i) -> void:
 
 ## A disabled body is taken out of the physics world, so kept cells cannot be stood on.
 func _set_collision(cell: MeshInstance3D, on: bool) -> void:
-	for child in cell.get_children():
-		if child is StaticBody3D:
-			child.process_mode = Node.PROCESS_MODE_INHERIT if on else Node.PROCESS_MODE_DISABLED
+	if not cell.has_meta("body"):
+		return
+	var body: StaticBody3D = cell.get_meta("body")
+	if (body.process_mode != Node.PROCESS_MODE_DISABLED) != on:
+		body.process_mode = Node.PROCESS_MODE_INHERIT if on else Node.PROCESS_MODE_DISABLED
+
+
+## Collision follows what is drawn. Cells waiting to be swapped in (or out) are hidden, but their
+## ground has a slightly different shape from the cell shown in their place, so having both solid
+## leaves invisible bumps. A hidden cell is only solid where nothing solid is shown.
+func _update_collision() -> void:
+	var solid := {} # Shown cells with collision, and every cell above them.
+	var hidden: Array[Vector3i] = []
+	for key in _nodes:
+		var cell: MeshInstance3D = _nodes[key]
+		if not cell.has_meta("body"):
+			continue
+		if not cell.visible:
+			hidden.append(key)
+			continue
+		_set_collision(cell, true)
+		solid[key] = true
+		var k: Vector3i = key
+		while k.x > 0:
+			k = _parent(k)
+			if solid.has(k):
+				break
+			solid[k] = false
+	for key in hidden:
+		var covered := solid.has(key) # Something solid is shown inside it.
+		var k := key
+		while not covered and k.x > 0:
+			k = _parent(k)
+			covered = solid.get(k, false) # Or a solid cell is shown over it.
+		_set_collision(_nodes[key], not covered)
 
 
 ## Drops kept cells once you are far enough away (keep_distance_factor times the distance at
@@ -667,10 +857,68 @@ func _drop_cached(key: Vector3i) -> void:
 	cell.queue_free()
 
 
+## Orders the waiting cells, most urgent last, so pop_back() hands it out. Big cells always
+## go first (they are the safety net), then the stand-ins and the other cells no finer than
+## them (so the big cells can step aside), then the rest. Within each, urgency is distance
+## measured in cell widths, shortened for cells in front of the camera and lengthened for
+## those behind it.
+func _sort_queue() -> void:
+	_view_at = _view()
+	var urgency: Dictionary = {}
+	for key: Vector3i in _queue:
+		urgency[key] = _urgency(key)
+	_queue.sort_custom(func(a: Vector3i, b: Vector3i) -> bool: return urgency[a] > urgency[b])
+
+
 func _urgency(key: Vector3i) -> float:
 	if key.x == 0:
-		return -1.0
-	return _desired[key] * float(1 << key.x)
+		return -3000000.0
+	var distance: float = _desired.get(key, _stand_ins.get(key, 0.0))
+	var widths: float = distance * float(1 << key.x) / settings.cell_size
+	var u: float = widths * _view_factor(key)
+	if _stand_ins.has(key) or (key.x <= _stand_in_level() and _stand_in_roots.has(_root_of(key))):
+		u -= 2000000.0 # Stand-ins, and the coarse cells beside them, so their big cell can step aside.
+	return u
+
+
+## The level stand-ins are built at (0 when there are none).
+func _stand_in_level() -> int:
+	# At least level 2: a cell is only counted as covering a gap from level 2 down.
+	var level: int = maxi(max_lod - stand_in_levels, 2)
+	return level if stand_in_levels > 0 and level < max_lod else 0
+
+
+## The camera's position (scene) and the way it looks, or a zero direction if there is none.
+func _view() -> Array:
+	var camera: Camera3D = get_viewport().get_camera_3d() if is_inside_tree() else null
+	if camera == null:
+		return [Vector3.ZERO, Vector3.ZERO]
+	return [camera.global_position, -camera.global_transform.basis.z]
+
+
+func _view_turned() -> bool:
+	var now: Array = _view()
+	var was: Vector3 = _view_at[1]
+	var dir: Vector3 = now[1]
+	if dir == Vector3.ZERO or was == Vector3.ZERO:
+		return false
+	return was.dot(dir) < cos(deg_to_rad(view_resort_degrees))
+
+
+## 1 / view_priority straight ahead, 1 at the side, view_priority behind.
+func _view_factor(key: Vector3i) -> float:
+	var dir: Vector3 = _view_at[1]
+	if dir == Vector3.ZERO or view_priority <= 1.0:
+		return 1.0
+	var size: float = settings.cell_size / float(1 << key.x)
+	var cx: float = (float(key.y) + 0.5) * size
+	var cz: float = (float(key.z) + 0.5) * size
+	var centre: Vector3 = Vector3(cx - _origin_x, settings.trend(cx, cz) - _origin_y, cz - _origin_z)
+	var to: Vector3 = centre - (_view_at[0] as Vector3)
+	if to.length() < size * 0.75:
+		return 1.0 / view_priority # The camera is over this cell: it is in view whatever the angle.
+	var facing: float = to.normalized().dot(dir)
+	return pow(view_priority, -clampf(facing * 1.4, -1.0, 1.0))
 
 
 static func _parent(key: Vector3i) -> Vector3i:
@@ -730,8 +978,8 @@ func _resolve() -> void:
 			var k: Vector3i = key
 			while k.x > 1:
 				k = _parent(k)
-				if _nodes.has(k) and _nodes[k].visible:
-					covered = true
+				if _nodes.has(k) and (_nodes[k].visible or (kept.has(k) and _stand_ins.has(k))):
+					covered = true # (A built stand-in covers it: it is shown below once the big cell steps aside.)
 					break
 			if not covered:
 				while k.x > 0:
@@ -740,7 +988,7 @@ func _resolve() -> void:
 		for root in spare_roots:
 			var cell: MeshInstance3D = _nodes[root]
 			if _active.has(root):
-				if blocked.has(root):
+				if blocked.has(root) and holes.has(root):
 					kept[root] = true
 				else:
 					_active.erase(root)
@@ -755,6 +1003,13 @@ func _resolve() -> void:
 			else:
 				cell.visible = false
 
+	# Built stand-ins still waiting on their smaller cells show, unless the big cell under them
+	# is still up (it steps aside once nothing else in it is missing).
+	for key in kept:
+		if _stand_ins.has(key):
+			var root := _root_of(key)
+			_nodes[key].visible = not (_nodes.has(root) and _nodes[root].visible)
+
 	for key in _desired:
 		if _nodes.has(key):
 			var show := true
@@ -765,7 +1020,42 @@ func _resolve() -> void:
 					show = false
 					break
 			_nodes[key].visible = show
+	_update_edge_drops()
+	_update_collision()
 	_start_fresh_fades()
+
+
+## Tells each shown cell how many levels coarser the shown cell across each of its edges is
+## (0 when it is the same size or finer), so the terrain shader can bend the edge onto it.
+func _update_edge_drops() -> void:
+	var shown := {}
+	for key in _nodes:
+		if _nodes[key].visible:
+			shown[key] = _nodes[key]
+	for key: Vector3i in shown:
+		var drops := Vector4.ZERO
+		# Only the two edges on the outside of the cell's parent: across the other two are cells
+		# split from the same parent, which are never coarser than this one.
+		for axis in 2:
+			var x := key.y
+			var z := key.z
+			var e: int
+			if axis == 0: # Edges 0 (z-) and 1 (z+).
+				e = z & 1
+				z += 1 if e == 1 else -1
+			else: # Edges 2 (x-) and 3 (x+).
+				e = 2 + (x & 1)
+				x += 1 if e == 3 else -1
+			if key.x == 0 or shown.has(Vector3i(key.x, x, z)):
+				continue
+			for d in range(1, key.x + 1):
+				if shown.has(Vector3i(key.x - d, x >> d, z >> d)):
+					drops[e] = float(mini(d, _MAX_EDGE_DROP))
+					break
+		var cell: MeshInstance3D = shown[key]
+		if cell.get_meta("edge_drop", Vector4.ZERO) != drops:
+			cell.set_meta("edge_drop", drops)
+			cell.set_instance_shader_parameter("edge_drop", drops)
 
 
 ## Starts the fade-in of a cell's new trees the first time it is shown.
@@ -793,6 +1083,8 @@ static func _root_of(key: Vector3i) -> Vector3i:
 func _start_jobs() -> void:
 	if not use_threads:
 		# No threads: build here, most urgent first, until this frame's time budget is spent.
+		if _round_wait > 0:
+			return # Easing off: _collect() counts the frames down.
 		var start := Time.get_ticks_usec()
 		while not _queue.is_empty():
 			var key: Vector3i = _queue.pop_back()
@@ -801,7 +1093,7 @@ func _start_jobs() -> void:
 			if float(Time.get_ticks_usec() - start) >= main_thread_budget_ms * 1000.0:
 				break
 		return
-	var limit := max_jobs if max_jobs > 0 else clampi(OS.get_processor_count() - 2, 1, 6)
+	var limit := get_builder_count()
 	for i in range(_tasks.size() - 1, -1, -1):
 		if WorkerThreadPool.is_task_completed(_tasks[i]):
 			WorkerThreadPool.wait_for_task_completion(_tasks[i])
@@ -809,11 +1101,13 @@ func _start_jobs() -> void:
 	# Keep one spare cell per builder, so a builder that finishes goes straight on to the next
 	# instead of idling until the next frame. No more than that: the queue is re-sorted as you move.
 	_mutex.lock()
+	_builders_allowed = limit
 	while _handoff.size() < limit and not _queue.is_empty():
 		var key: Vector3i = _queue.pop_back()
 		_running[key] = true
 		_handoff.append(key)
 	var wanted := mini(limit, _tasks.size() + _handoff.size())
+	_builders += maxi(wanted - _tasks.size(), 0)
 	_mutex.unlock()
 	# High priority: Godot only lets low-priority tasks use 30% of its worker threads (one
 	# thread on a 4-core machine, two on 8), whatever max_jobs says. The limit above is what
@@ -831,27 +1125,38 @@ func _new_mesh() -> ArrayMesh:
 	return mesh
 
 
-## One builder, on a worker thread: builds the handed-over cells until there are none left.
+## One builder, on a worker thread: builds the handed-over cells until there are none left, or
+## until there are more builders than allowed.
 func _build_waiting() -> void:
 	while not _closing:
 		_mutex.lock()
-		var waiting := not _handoff.is_empty()
+		var waiting := not _handoff.is_empty() and _builders <= _builders_allowed
 		var key: Vector3i = _handoff.pop_front() if waiting else Vector3i.ZERO
+		if not waiting:
+			_builders -= 1
 		_mutex.unlock()
 		if not waiting:
 			return
 		_build(key)
 
 
-func _collect() -> void:
-	_mutex.lock()
-	var take := mini(cells_per_frame, _results.size())
-	var ready := _results.slice(0, take)
-	_results = _results.slice(take)
-	_mutex.unlock()
-	if ready.is_empty():
+## Adds finished cells to the scene: at least one, then more while there is time left in
+## main_thread_budget_ms (a close cell takes several milliseconds, nearly all of it handing its
+## collision to the physics engine). show_now = false leaves what is shown to a _select() that
+## follows in the same frame.
+func _collect(show_now: bool) -> void:
+	if _round_wait > 0:
+		_round_wait -= 1
 		return
-	for r in ready:
+	var start := Time.get_ticks_usec()
+	var added := 0
+	while added < cells_per_frame:
+		_mutex.lock()
+		var r: Dictionary = _results.pop_front() if not _results.is_empty() else {}
+		_mutex.unlock()
+		if r.is_empty():
+			break
+		added += 1
 		var key: Vector3i = r.key
 		_running.erase(key)
 		_batch_done += 1
@@ -859,10 +1164,16 @@ func _collect() -> void:
 		if _nodes.has(key) or _cache.has(key):
 			continue
 		_add_cell(r)
-		if not (_desired.has(key) or _base.has(key)):
+		if not (_desired.has(key) or _base.has(key) or _stand_ins.has(key)):
 			_retire(key) # Arrived after it stopped being wanted: keep it for later.
-	_resolve()
-	_trim_cache(_select_at.x, _select_at.y, _select_at.z)
+		if float(Time.get_ticks_usec() - start) >= main_thread_budget_ms * 1000.0:
+			break
+	if added == 0:
+		return
+	_round_wait = _pacer.frames_per_round() - 1
+	if show_now:
+		_resolve()
+		_trim_cache(_select_at.x, _select_at.y, _select_at.z)
 	_report()
 
 
@@ -870,11 +1181,11 @@ func _report() -> void:
 	progress.emit(_batch_done, _batch_total)
 	if _batch_total < 20 and not log_all_batches:
 		return
-	var tenth := _batch_done * 10 / maxi(_batch_total, 1)
+	var tenth := floori(10.0 * _batch_done / maxi(_batch_total, 1))
 	if tenth != _batch_logged:
 		_batch_logged = tenth
 		print("[DownhillTerrain] building cells: %d / %d (%d%%), %d on screen" % [
-			_batch_done, _batch_total, _batch_done * 100 / maxi(_batch_total, 1), _nodes.size()])
+			_batch_done, _batch_total, floori(100.0 * _batch_done / maxi(_batch_total, 1)), _nodes.size()])
 	if _batch_done >= _batch_total:
 		print("[DownhillTerrain] batch finished: %d cells in %.2f s" % [
 			_batch_total, float(Time.get_ticks_msec() - _batch_start) / 1000.0])
@@ -905,6 +1216,7 @@ func _add_cell(r: Dictionary) -> void:
 		body.physics_material_override = _physics_material
 		body.add_child(holder)
 		cell.add_child(body)
+		cell.set_meta("body", body)
 	if r.tree_count > 0:
 		cell.set_meta("fresh_rank", _fresh_rank(r.key))
 		# Cards everywhere (the shader hides them up close); models as well in close cells,
@@ -923,10 +1235,10 @@ func _add_cell(r: Dictionary) -> void:
 		rocks_node.material_override = rock_material
 		rocks_node.name = "Rocks"
 		cell.add_child(rocks_node)
-	# Estimated memory: vertex (position, normal, colour), 16-bit indices, collision faces,
-	# pool water and tree instances (cards everywhere, models as well in close cells).
+	# Estimated memory: vertex (position, normal, colour, edge stitching), 16-bit
+	# indices, collision faces, pool water and tree instances (cards everywhere, models as well in close cells).
 	var trees_bytes: int = r.tree_count * 64 * (2 if _cell_has_models(r.size) else 1)
-	cell.set_meta("bytes", r.vertex_count * 20 + _indices.size() * 2 + r.faces.size() * 12 + r.water_vertices * 24 + trees_bytes + r.rock_count * 48)
+	cell.set_meta("bytes", r.vertex_count * 44 + _indices.size() * 2 + r.faces.size() * 12 + r.water_vertices * 24 + trees_bytes + r.rock_count * 48)
 	add_child(cell)
 	_nodes[r.key] = cell
 
@@ -1030,6 +1342,8 @@ func _build(key: Vector3i) -> void:
 	colours.resize(main + 4 * vw)
 	var low := INF
 	var high := -INF
+	var driest := INF
+	var wettest := -INF
 	var frozen := s.is_frozen()
 	var damp := s._moist # s.moisture() is written out in the loops below: script calls are slow.
 	var has_features := s.ramps or s.crevices or s.course_ramp_spacing > 0.0
@@ -1041,6 +1355,8 @@ func _build(key: Vector3i) -> void:
 			var normal := Vector3(heights[g - 1] - heights[g + 1], 2.0 * step, heights[g - gw] - heights[g + gw]).normalized()
 			var wx := ox + float(i) * step
 			var moist := clampf(damp.get_noise_2d(wx, wz) * 0.9 + 0.5, 0.0, 1.0)
+			driest = minf(driest, moist)
+			wettest = maxf(wettest, moist)
 			var cover := ground_cover(s, moist, s.rock_patch(wx, wz), normal.y)
 			if s.trails and cover.x > 0.0:
 				# Open ground along the trails (no forest-floor or canopy tint there).
@@ -1079,14 +1395,57 @@ func _build(key: Vector3i) -> void:
 			normals[dst] = normals[src]
 			colours[dst] = colours[src]
 
+	# Edge stitching, so no crack or skirt wall shows beside a coarser cell: how far each edge
+	# point has to move to lie on the edge of a neighbour 1 to 4 levels coarser (CUSTOM0), and
+	# which edge it is on (UV.x). See shaders/edge_stitch.gdshaderinc and _update_edge_drops().
+	var edge_shift := PackedFloat32Array()
+	edge_shift.resize((main + 4 * vw) * 4)
+	var edge_id := PackedVector2Array()
+	edge_id.resize(main + 4 * vw)
+	for e in 4:
+		var place := key.y if e < 2 else key.z
+		var beyond := {} # Edge heights past this cell's own points, looked up once each.
+		for k in range(1, n):
+			var src := _edge_vertex(e, k, n)
+			var shifts := Vector4.ZERO
+			for d in range(1, _MAX_EDGE_DROP + 1):
+				var dd := mini(d, key.x) # Never coarser than a big cell.
+				if dd == 0:
+					break
+				var m := 1 << dd
+				var offset := (place - ((place >> dd) << dd)) * n # This cell's start on the coarse grid, in steps.
+				var k0 := (((offset + k) >> dd) << dd) - offset
+				if k0 == k:
+					continue # On a point of the coarse edge already: nothing to move.
+				var ends := Vector2.ZERO
+				for side in 2:
+					var at := k0 + side * m
+					var i := at if e < 2 else (0 if e == 2 else n)
+					var j := at if e >= 2 else (0 if e == 0 else n)
+					if at >= -1 and at <= n + 1:
+						ends[side] = heights[(j + 1) * gw + i + 1]
+					else:
+						if not beyond.has(at):
+							beyond[at] = s.height(ox + float(i) * step, oz + float(j) * step) - base
+						ends[side] = beyond[at]
+				shifts[d - 1] = lerpf(ends.x, ends.y, float(k - k0) / float(m)) - vertices[src].y
+			for v in [src, main + e * vw + k]: # The point and the skirt point under it.
+				edge_shift[v * 4] = shifts.x
+				edge_shift[v * 4 + 1] = shifts.y
+				edge_shift[v * 4 + 2] = shifts.z
+				edge_shift[v * 4 + 3] = shifts.w
+				edge_id[v] = Vector2(float(e + 1), 0.0)
+
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = vertices
 	arrays[Mesh.ARRAY_NORMAL] = normals
 	arrays[Mesh.ARRAY_COLOR] = colours
+	arrays[Mesh.ARRAY_TEX_UV] = edge_id
+	arrays[Mesh.ARRAY_CUSTOM0] = edge_shift
 	arrays[Mesh.ARRAY_INDEX] = _indices
 	var mesh := _new_mesh()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT)
 	mesh.surface_set_material(0, terrain_material)
 	mesh.custom_aabb = AABB(Vector3(0.0, low - skirt, 0.0), Vector3(size, high - low + skirt + tree_height * 4.0, size))
 
@@ -1094,13 +1453,9 @@ func _build(key: Vector3i) -> void:
 	var faces := PackedVector3Array()
 	if collision and size <= collision_cell_size:
 		faces.resize(n * n * 6)
-		var f := 0
-		for j in n:
-			for i in n:
-				var a := j * vw + i
-				for corner in [a, a + 1, a + vw, a + 1, a + vw + 1, a + vw]:
-					faces[f] = vertices[corner]
-					f += 1
+		var corners := _indices # The ground's triangles come first in it, then the skirts'.
+		for f in n * n * 6:
+			faces[f] = vertices[corners[f]]
 
 	# Pool water: a flat disc for each pool whose middle is in this cell.
 	var water: ArrayMesh = null
@@ -1132,13 +1487,20 @@ func _build(key: Vector3i) -> void:
 
 	var tree_buffer := PackedFloat32Array()
 	var tree_count := 0
-	if trees and key.x >= _tree_top_lod:
+	# Where moisture barely changes between two points of this cell's grid, the values seen
+	# above settle the quick skip below for the whole cell: nothing can grow in a cell that is
+	# dry all over, and a cell that is wet all over has no square to skip.
+	var threshold := forest_threshold(s)
+	var smooth_moisture := s.moisture_scale >= step * 100.0
+	var too_dry := smooth_moisture and not s.course and wettest < threshold - 0.03
+	var check_squares := not (smooth_moisture and driest > threshold)
+	if trees and key.x >= _tree_top_lod and not too_dry:
 		# Trees live on one fixed world grid at the finest level. Each square of this cell's
 		# tree grid stands for 4^n finest squares and picks one of them (by hash, one level at
 		# a time), so a coarse cell holds exactly a subset of the trees its smaller cells hold:
 		# same spot, size, turn and tint. Nothing moves when cells split or merge.
 		# With tree_detail_boost a cell holds the trees of a finer level (more squares).
-		var wet := forest_threshold(s)
+		var wet := threshold
 		var tree_level := _tree_level(key.x)
 		var t := tree_grid << (tree_level - key.x)
 		var fine_size := s.cell_size / float(1 << max_lod) / float(tree_grid)
@@ -1150,7 +1512,7 @@ func _build(key: Vector3i) -> void:
 				var gz := key.z * t + tj
 				# Quick skip: moisture barely changes across one square, so a square well
 				# below the forest threshold at its centre has no trees anywhere in it.
-				if clampf(damp.get_noise_2d((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) * 0.9 + 0.5, 0.0, 1.0) < wet - 0.03 \
+				if check_squares and clampf(damp.get_noise_2d((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) * 0.9 + 0.5, 0.0, 1.0) < wet - 0.03 \
 						and not (s.course and s.course_distance((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) < s.course_width * 0.5 + s.course_forest_band + square):
 					continue
 				var fx := gx
@@ -1293,6 +1655,19 @@ func _build(key: Vector3i) -> void:
 	_mutex.unlock()
 
 
+## Vertex index of point k along edge e (0: z = 0, 1: z = size, 2: x = 0, 3: x = size).
+static func _edge_vertex(e: int, k: int, n: int) -> int:
+	var vw: int = n + 1
+	match e:
+		0:
+			return k
+		1:
+			return n * vw + k
+		2:
+			return k * vw
+	return k * vw + n
+
+
 static func _hash(x: int, y: int, salt: int) -> float:
 	var h := (x * 374761393 + y * 668265263 + salt * 1442695041) & 0xFFFFFFFF
 	h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
@@ -1403,14 +1778,21 @@ func _setup_tree_fades() -> void:
 	elif tree_draw == TreeDraw.CARDS_ONLY:
 		_tree_fade.model_start = -2.0
 		_tree_fade.model_end = -1.0
+	var floor_colour := snow_forest_floor_color if settings.snowy else forest_floor_color
+	if floor_colour.a <= 0.0:
+		floor_colour = _tree_ground.get("floor", Color(0.18, 0.23, 0.11))
 	for m in _fade_materials():
-		m.set_shader_parameter("forest_floor_color", snow_forest_floor_color if settings.snowy else forest_floor_color)
+		m.set_shader_parameter("forest_floor_color", floor_colour)
 		m.set_shader_parameter("density_distance", _tree_fade.density)
 		m.set_shader_parameter("model_fade_start", _tree_fade.model_start)
 		m.set_shader_parameter("model_fade_end", _tree_fade.model_end)
 		m.set_shader_parameter("far_fade_start", _tree_fade.far_start)
 		m.set_shader_parameter("far_fade_end", _tree_fade.far_end)
 		m.set_shader_parameter("grow_rate", tree_grow_rate)
+	# Far forest painted on grass matches the trees too, unless the material has its own colour.
+	# (Snowy trees keep the snow shader's own canopy colour.)
+	if not settings.snowy and _tree_ground.has("canopy") and terrain_material.get_shader_parameter("forest_color") == null:
+		terrain_material.set_shader_parameter("forest_color", _tree_ground.canopy)
 	print("[DownhillTerrain] tree fades: all trees within %.0f m, models to cards %.0f-%.0f m, gone by %.0f m (detail boost %d)" % [
 		_tree_fade.density, _tree_fade.model_start, _tree_fade.model_end, _tree_fade.far_end, tree_detail_boost])
 

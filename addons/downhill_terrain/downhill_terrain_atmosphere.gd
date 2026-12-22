@@ -34,7 +34,6 @@ extends Node
 @export var match_fog_to_sky: bool = true
 
 var _slope_given := false
-var _camera_last: Camera3D
 
 
 func _ready() -> void:
@@ -81,5 +80,10 @@ func _process(_delta: float) -> void:
 	if match_fog_to_sky and env.sky != null and env.sky.sky_material is ProceduralSkyMaterial:
 		var sky := env.sky.sky_material as ProceduralSkyMaterial
 		env.fog_light_color = sky.sky_horizon_color
-		sky.ground_horizon_color = sky.sky_horizon_color
-		sky.ground_bottom_color = sky.sky_horizon_color.darkened(0.08)
+		# Only when they differ: any write to a sky material makes Godot work out the sky's
+		# lighting again, which is slow, even if the colour is the same.
+		if sky.ground_horizon_color != sky.sky_horizon_color:
+			sky.ground_horizon_color = sky.sky_horizon_color
+		var below := sky.sky_horizon_color.darkened(0.08)
+		if sky.ground_bottom_color != below:
+			sky.ground_bottom_color = below

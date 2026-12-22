@@ -6,7 +6,7 @@ config_version=5
 config/name="DownhillTerrain"
 config/description="Endless height-based terrain that always runs downhill: tilted noise terrain with ledges, rises, pools, trees and tilted volumetric clouds."
 run/main_scene="res://demo/demo.tscn"
-config/features=PackedStringArray("4.5", "Forward Plus")
+config/features=PackedStringArray("4.8", "Forward Plus")
 
 [display]
 
