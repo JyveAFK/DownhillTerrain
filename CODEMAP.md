@@ -55,6 +55,8 @@ Shaders, in `shaders/`: `terrain.gdshader` (grass), `terrain_snow.gdshader` (sno
 ## Where to start for common jobs
 
 - **Shape of the ground, or a new feature on it:** `height()` and `features()` in the settings.
+  `along()`, `moisture()`, `rock_patch()` and the hashes are also written out in `height()`, `_ground()`
+  and the node's `_build()` for speed: keep the copies the same.
 - **Where trees grow:** `keep_clear()` in the settings keeps them off places. `_build()` and
   `_tree_at()` in the node both place trees and must match, or games hit trees that aren't drawn.
 - **How trees fade:** `tree_fade.gdshaderinc` and `tree_weights()` in the node must match.

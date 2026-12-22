@@ -182,9 +182,12 @@ var _was_split := {} # Cells split on the last selection (for the merge margin).
 var _build_count := 0
 var _select_at := Vector3.ZERO # World x, z and altitude term of the last selection.
 var _queue: Array[Vector3i] = []
-var _running := {}
+var _running := {} # Cells handed to the builders and not collected yet.
+var _handoff: Array[Vector3i] = [] # The ones no builder has picked up yet, most urgent first (_mutex).
+var _tasks: Array[int] = [] # WorkerThreadPool ids of the builders at work.
 var _results: Array = []
 var _mutex := Mutex.new()
+var _mesh_mutex := Mutex.new() # See _new_mesh().
 var _indices := PackedInt32Array()
 var _origin_x := 0.0
 var _origin_y := 0.0
@@ -266,9 +269,12 @@ func start() -> void:
 func _exit_tree() -> void:
 	_closing = true
 	_queue.clear()
-	for key in _running:
-		if _running[key] >= 0:
-			WorkerThreadPool.wait_for_task_completion(_running[key])
+	_mutex.lock()
+	_handoff.clear()
+	_mutex.unlock()
+	for task in _tasks:
+		WorkerThreadPool.wait_for_task_completion(task)
+	_tasks.clear()
 	_running.clear()
 
 
@@ -790,15 +796,51 @@ func _start_jobs() -> void:
 		var start := Time.get_ticks_usec()
 		while not _queue.is_empty():
 			var key: Vector3i = _queue.pop_back()
-			_running[key] = -1
+			_running[key] = true
 			_build(key)
 			if float(Time.get_ticks_usec() - start) >= main_thread_budget_ms * 1000.0:
 				break
 		return
 	var limit := max_jobs if max_jobs > 0 else clampi(OS.get_processor_count() - 2, 1, 6)
-	while _running.size() < limit and not _queue.is_empty():
+	for i in range(_tasks.size() - 1, -1, -1):
+		if WorkerThreadPool.is_task_completed(_tasks[i]):
+			WorkerThreadPool.wait_for_task_completion(_tasks[i])
+			_tasks.remove_at(i)
+	# Keep one spare cell per builder, so a builder that finishes goes straight on to the next
+	# instead of idling until the next frame. No more than that: the queue is re-sorted as you move.
+	_mutex.lock()
+	while _handoff.size() < limit and not _queue.is_empty():
 		var key: Vector3i = _queue.pop_back()
-		_running[key] = WorkerThreadPool.add_task(_build.bind(key), false, "DownhillTerrain cell")
+		_running[key] = true
+		_handoff.append(key)
+	var wanted := mini(limit, _tasks.size() + _handoff.size())
+	_mutex.unlock()
+	# High priority: Godot only lets low-priority tasks use 30% of its worker threads (one
+	# thread on a 4-core machine, two on 8), whatever max_jobs says. The limit above is what
+	# leaves processor time for the game.
+	while _tasks.size() < wanted:
+		_tasks.append(WorkerThreadPool.add_task(_build_waiting, true, "DownhillTerrain cells"))
+
+
+## An empty mesh for a cell, one builder at a time: with no display (--headless) Godot's stand-in
+## renderer mixes up meshes that two threads make at the same moment.
+func _new_mesh() -> ArrayMesh:
+	_mesh_mutex.lock()
+	var mesh := ArrayMesh.new()
+	_mesh_mutex.unlock()
+	return mesh
+
+
+## One builder, on a worker thread: builds the handed-over cells until there are none left.
+func _build_waiting() -> void:
+	while not _closing:
+		_mutex.lock()
+		var waiting := not _handoff.is_empty()
+		var key: Vector3i = _handoff.pop_front() if waiting else Vector3i.ZERO
+		_mutex.unlock()
+		if not waiting:
+			return
+		_build(key)
 
 
 func _collect() -> void:
@@ -811,8 +853,6 @@ func _collect() -> void:
 		return
 	for r in ready:
 		var key: Vector3i = r.key
-		if _running[key] >= 0:
-			WorkerThreadPool.wait_for_task_completion(_running[key])
 		_running.erase(key)
 		_batch_done += 1
 		_build_count += 1
@@ -960,7 +1000,8 @@ static func forest_threshold(s: DownhillTerrainSettings) -> float:
 func _build(key: Vector3i) -> void:
 	if _closing:
 		return
-	var s := settings
+	# A private copy: threads calling into one shared settings object slow each other down a lot.
+	var s := settings.thread_copy()
 	var size := s.cell_size / float(1 << key.x)
 	var n := cell_resolution
 	var step := size / float(n)
@@ -990,6 +1031,7 @@ func _build(key: Vector3i) -> void:
 	var low := INF
 	var high := -INF
 	var frozen := s.is_frozen()
+	var damp := s._moist # s.moisture() is written out in the loops below: script calls are slow.
 	var has_features := s.ramps or s.crevices or s.course_ramp_spacing > 0.0
 	for j in vw:
 		var wz := oz + float(j) * step
@@ -998,7 +1040,7 @@ func _build(key: Vector3i) -> void:
 			var h := heights[g]
 			var normal := Vector3(heights[g - 1] - heights[g + 1], 2.0 * step, heights[g - gw] - heights[g + gw]).normalized()
 			var wx := ox + float(i) * step
-			var moist := s.moisture(wx, wz)
+			var moist := clampf(damp.get_noise_2d(wx, wz) * 0.9 + 0.5, 0.0, 1.0)
 			var cover := ground_cover(s, moist, s.rock_patch(wx, wz), normal.y)
 			if s.trails and cover.x > 0.0:
 				# Open ground along the trails (no forest-floor or canopy tint there).
@@ -1043,7 +1085,7 @@ func _build(key: Vector3i) -> void:
 	arrays[Mesh.ARRAY_NORMAL] = normals
 	arrays[Mesh.ARRAY_COLOR] = colours
 	arrays[Mesh.ARRAY_INDEX] = _indices
-	var mesh := ArrayMesh.new()
+	var mesh := _new_mesh()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	mesh.surface_set_material(0, terrain_material)
 	mesh.custom_aabb = AABB(Vector3(0.0, low - skirt, 0.0), Vector3(size, high - low + skirt + tree_height * 4.0, size))
@@ -1084,7 +1126,7 @@ func _build(key: Vector3i) -> void:
 			water_arrays.resize(Mesh.ARRAY_MAX)
 			water_arrays[Mesh.ARRAY_VERTEX] = wv
 			water_arrays[Mesh.ARRAY_NORMAL] = wn
-			water = ArrayMesh.new()
+			water = _new_mesh()
 			water.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, water_arrays)
 			water_vertices = wv.size()
 
@@ -1108,30 +1150,40 @@ func _build(key: Vector3i) -> void:
 				var gz := key.z * t + tj
 				# Quick skip: moisture barely changes across one square, so a square well
 				# below the forest threshold at its centre has no trees anywhere in it.
-				if s.moisture((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) < wet - 0.03 \
+				if clampf(damp.get_noise_2d((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) * 0.9 + 0.5, 0.0, 1.0) < wet - 0.03 \
 						and not (s.course and s.course_distance((float(gx) + 0.5) * square, (float(gz) + 0.5) * square) < s.course_width * 0.5 + s.course_forest_band + square):
 					continue
 				var fx := gx
 				var fz := gz
 				for level in range(tree_level, max_lod):
-					var q := int(_hash(fx, fz, 1000 + level) * 4.0)
+					# _hash(fx, fz, 1000 + level) written out: this is the most-run line here.
+					var mix := (fx * 374761393 + fz * 668265263 + (1000 + level) * 1442695041) & 0xFFFFFFFF
+					mix = ((mix ^ (mix >> 13)) * 1274126177) & 0xFFFFFFFF
+					var q := ((mix ^ (mix >> 16)) & 0xFFFFFF) >> 22 # Its top two bits: 0 to 3.
 					fx = fx * 2 + (q & 1)
 					fz = fz * 2 + (q >> 1)
 				var wx := (float(fx) + _hash(fx, fz, 11)) * fine_size
 				var wz := (float(fz) + _hash(fx, fz, 12)) * fine_size
 				# Forest test on the true ground, not this cell's mesh, so every level agrees.
-				var moist := s.moisture(wx, wz)
+				var moist := clampf(damp.get_noise_2d(wx, wz) * 0.9 + 0.5, 0.0, 1.0)
 				var band := s.course_forest(wx, wz) if s.course else 0.0 # forest along a course
 				if moist <= wet and band <= 0.0:
+					continue
+				# The dice roll that thins the forest edge comes before the height lookups (the
+				# slow part): wetness and rock patches alone already limit the cover.
+				var patch := s.rock_patch(wx, wz)
+				var roll := _hash(fx, fz, 13)
+				var most := maxf(smoothstep(wet, wet + 0.12, moist) * (1.0 - patch), band)
+				if most <= 0.02 or roll > pow(most, 0.6) + 0.000001:
 					continue
 				var ht := s.height(wx, wz)
 				# Slope across about 15 m, like a mid-detail cell sees it: small bumps don't
 				# stop trees, and it matches the forest tint on the ground better.
 				var slope_x := s.height(wx + 15.0, wz) - ht
 				var slope_z := s.height(wx, wz + 15.0) - ht
-				var cover := ground_cover(s, moist, s.rock_patch(wx, wz), 15.0 / sqrt(slope_x * slope_x + slope_z * slope_z + 225.0)).x
+				var cover := ground_cover(s, moist, patch, 15.0 / sqrt(slope_x * slope_x + slope_z * slope_z + 225.0)).x
 				cover = maxf(cover, band)
-				if cover <= 0.02 or _hash(fx, fz, 13) > pow(cover, 0.6):
+				if cover <= 0.02 or roll > pow(cover, 0.6):
 					continue
 				if ht < s.water_level(wx, wz) + 0.5: # Not in a pool.
 					continue
