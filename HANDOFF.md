@@ -344,6 +344,23 @@ close cell still costs 6-7 ms: collision is what to improve next. Snow drawn bef
 same picture. Every test in the README's list for cells, trees, collision and snow passes. Not checked: a
 real GPU, more than 2 cores, SnowTime itself.
 
+## Rainbow trees in Compatibility (23 Dec, from NoisyTerrain PR 22)
+
+Close-up trees came out in random bright colours in the Compatibility renderer, which web builds use.
+It is a Godot 4.8 bug: when a MultiMesh has custom data but no colours, the driver leaves the instance
+colour unfilled, so the raw bits of each tree's rank and tint were read as a colour and multiplied into
+the tree. Far-off cards don't use that colour, so they were right.
+
+- In Compatibility each tree now carries a white colour (`_tree_stride` 20 instead of 16 floats). The
+  driver reserves that space either way. Forward+ and Mobile keep the old layout.
+- Godot's master branch has a fix. Once the project needs a version with it, `_tree_stride` can go back
+  to a fixed 16.
+- Rocks have no custom data, so they don't need it.
+- `tools/screenshot.gd --quick` draws only cards, so it can't show this bug.
+- Checked on Godot 4.8, software rendering: conifers on grass and snowy broadleaf trees, rainbow before
+  and right after in Compatibility; the snowy Forward+ picture is the same pixel for pixel; `cell_hash`
+  and `tree_subset_test` give the same results. Not checked: a real GPU, a web export.
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run
