@@ -59,6 +59,6 @@ func _trees(terr: DownhillTerrain, key: Vector3i) -> Array:
 	var out := []
 	var b: PackedFloat32Array = r.tree_buffer
 	for i in r.tree_count:
-		var o: int = i * 16
-		out.append({"x": r.x + b[o + 3], "z": r.z + b[o + 11], "scale": b[o + 5], "rank": b[o + 12], "tint": b[o + 13]})
+		var o: int = i * terr._tree_stride
+		out.append({"x": r.x + b[o + 3], "z": r.z + b[o + 11], "scale": b[o + 5], "rank": b[o + terr._tree_stride - 4], "tint": b[o + terr._tree_stride - 3]})
 	return out
