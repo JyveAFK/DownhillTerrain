@@ -8,6 +8,7 @@ extends SceneTree
 ##   --pool                adds a shot of the nearest pool to the start
 ##   --tilt=N --wander=N   change the slope before starting
 ##   --snow                the snowy-mountain look (snow, rock, snow-laden trees, ice)
+##   --lava                the lava look (demo/lava_demo.tscn); add --night for the dark.
 ##   --tree=N              built-in tree (DownhillTerrain.TreePreset: 0 conifer, 1 palm, 2 broadleaf, 3 tall pine)
 ##   --impostors=N         DownhillTerrain.ImpostorLayout (0 = off, the flat cards)
 ##   --noclouds            remove the clouds
@@ -30,7 +31,7 @@ func _init() -> void:
 
 func _run() -> void:
 	var args := OS.get_cmdline_user_args()
-	var scene: Node = load("res://demo/demo.tscn").instantiate()
+	var scene: Node = load("res://demo/lava_demo.tscn" if args.has("--lava") else "res://demo/demo.tscn").instantiate()
 	var terrain: DownhillTerrain = scene.get_node("DownhillTerrain")
 	var out := "user://shots"
 	for a in args:
@@ -40,6 +41,8 @@ func _run() -> void:
 			terrain.settings.tilt_degrees = float(a.trim_prefix("--tilt="))
 		if a.begins_with("--wander="):
 			terrain.settings.wander_degrees = float(a.trim_prefix("--wander="))
+	if args.has("--night"):
+		scene.get_node("Sun").light_energy = 0.02
 	if args.has("--snow"):
 		terrain.settings.snowy = true
 	for a in args:

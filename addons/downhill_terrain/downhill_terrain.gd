@@ -294,7 +294,7 @@ func start() -> void:
 	await _begin_stage(2, "Preparing the trees")
 	_make_materials()
 	_indices = _make_indices(cell_resolution)
-	var source := tree_mesh if tree_mesh != null else ImpostorTestTrees.preset(int(tree_preset), settings.snowy)
+	var source := tree_mesh if tree_mesh != null else ImpostorTestTrees.preset(int(tree_preset), settings.is_snowy(), settings.lava)
 	_tree_model = _prepare_tree_model(source)
 	_tree_ground = ImpostorTestTrees.ground_colours(source)
 	_tree_card = _make_tree_card()
@@ -306,7 +306,10 @@ func start() -> void:
 		if rock_material == null:
 			var rm := ShaderMaterial.new()
 			rm.shader = load(_SHADERS + "rock.gdshader")
-			rm.set_shader_parameter("snow_cover", 0.75 if settings.snowy else 0.0)
+			rm.set_shader_parameter("snow_cover", 0.75 if settings.is_snowy() else 0.0)
+			if settings.lava: # Black basalt.
+				rm.set_shader_parameter("rock_color", Color(0.2, 0.185, 0.18))
+				rm.set_shader_parameter("rock_dark_color", Color(0.055, 0.05, 0.05))
 			rock_material = rm
 	_physics_material = PhysicsMaterial.new()
 	_physics_material.friction = ground_friction
@@ -430,6 +433,41 @@ func get_crevice(scene_x: float, scene_z: float) -> float:
 ## mountain; always 0 otherwise).
 func get_ice(scene_x: float, scene_z: float) -> float:
 	return settings.ice_amount(scene_x + _origin_x, scene_z + _origin_z)
+
+
+## 0 to 1: how much of the ground at a scene position is molten lava to ride on (rivers and pools).
+func get_lava(scene_x: float, scene_z: float) -> float:
+	return settings.lava_amount(scene_x + _origin_x, scene_z + _origin_z)
+
+
+## 0 to 1: how hot the ground is: 1 on lava or over a crevice, fading out away from a river.
+func get_lava_heat(scene_x: float, scene_z: float) -> float:
+	return settings.lava_heat(scene_x + _origin_x, scene_z + _origin_z)
+
+
+## How dark it is (0 day, 1 night) for the lava's glow, and how many times brighter it is at night.
+## DownhillTerrainAtmosphere calls it each frame; it only does anything when the light has changed.
+func set_lava_night(night: float, brighter := 1.5) -> void:
+	var boost := lerpf(1.0, brighter, clampf(night, 0.0, 1.0))
+	if terrain_material != null and absf(boost - _lava_boost) > 0.002:
+		_lava_boost = boost
+		terrain_material.set_shader_parameter("night_boost", boost)
+
+
+## Which way the nearest lava river flows: a horizontal unit vector (downhill where there is none).
+func get_lava_flow(scene_x: float, scene_z: float) -> Vector3:
+	var d := settings.lava_flow(scene_x + _origin_x, scene_z + _origin_z)
+	return Vector3(d.x, 0.0, d.y)
+
+
+## A point on the lava in the middle of the nearest river, `ahead` metres further down the slope
+## (negative = uphill), in scene coordinates; Vector3.INF where there is no river nearby. Something
+## to steer for, or to throw blobs from. `second` picks the river's other channel.
+func get_river_point(scene_x: float, scene_z: float, ahead: float, second := false) -> Vector3:
+	var p := settings.river_point(scene_x + _origin_x, scene_z + _origin_z, ahead, second)
+	if not p.is_finite():
+		return Vector3.INF
+	return Vector3(p.x - _origin_x, settings.height(p.x, p.y) - _origin_y, p.y - _origin_z)
 
 
 ## The pool water surface over a scene position, in scene coordinates (-INF = no pool there).
@@ -663,7 +701,14 @@ func _shift_origin(follow: Node3D) -> void:
 	origin_shifted.emit(offset)
 
 
+var _lava_boost := 1.0
+
+
 func _push_origin() -> void:
+	if settings.lava and terrain_material != null:
+		var values := settings.river_shader_values(_origin_x, _origin_z)
+		for value_name: String in values:
+			terrain_material.set_shader_parameter(value_name, values[value_name])
 	if water_material != null:
 		water_material.set_shader_parameter("origin_wrap", Vector2(fposmod(_origin_x, 1024.0), fposmod(_origin_z, 1024.0)))
 
@@ -1307,10 +1352,12 @@ func _tree_level(cell_level: int) -> int:
 static func ground_cover(s: DownhillTerrainSettings, moist: float, rock_patch: float, normal_y: float) -> Vector2:
 	var angle := rad_to_deg(acos(clampf(normal_y, -1.0, 1.0)))
 	var steep := angle - s.tilt_degrees
-	var limit := s.snow_rock_steepness if s.snowy else s.rock_steepness # Snow clings to steeper ground than grass shows.
+	var limit := s.snow_rock_steepness if s.is_snowy() else s.rock_steepness # Snow clings to steeper ground than grass shows.
 	var rock := maxf(rock_patch, smoothstep(limit - 5.0, limit + 5.0, steep))
 	var wet := forest_threshold(s)
 	var forest := smoothstep(wet, wet + 0.12, moist) * (1.0 - rock) * smoothstep(limit, limit - 8.0, steep)
+	if s.lava:
+		forest *= s.lava_tree_amount
 	return Vector2(forest, rock)
 
 
@@ -1356,6 +1403,9 @@ func _build(key: Vector3i) -> void:
 	var driest := INF
 	var wettest := -INF
 	var frozen := s.is_frozen()
+	var glow := PackedFloat32Array() # Lava worlds: how much of a crevice's glow is here (UV.y).
+	if s.lava:
+		glow.resize(main + 4 * vw)
 	var damp := s._moist # s.moisture() is written out in the loops below: script calls are slow.
 	var has_features := s.ramps or s.crevices or s.course_ramp_spacing > 0.0
 	for j in vw:
@@ -1387,11 +1437,19 @@ func _build(key: Vector3i) -> void:
 				# Ramps are packed snow (dry, bluer); crevices are ice, with no rock or trees.
 				var feature := s.features(wx, wz)
 				moist = lerpf(moist, 0.0, feature.y * 0.8)
+				if s.lava:
+					glow[v] = feature.z
 				if feature.z > 0.0:
 					ice = maxf(ice, feature.z)
 					cover = cover * (1.0 - feature.z)
-			# Alpha: ice (frozen pools, crevices) on a snowy mountain; unused otherwise.
-			colours[v] = Color(moist, cover.x, cover.y, ice if s.snowy else 1.0)
+			# Alpha: ice (frozen pools, crevices) on a snowy mountain, lava pools on a lava world (the
+			# shader works out the rivers itself); unused otherwise.
+			var alpha := 1.0
+			if s.lava:
+				alpha = s._lava_pool(wx, wz)
+			elif s.is_snowy():
+				alpha = ice
+			colours[v] = Color(moist, cover.x, cover.y, alpha)
 			low = minf(low, h)
 			high = maxf(high, h)
 
@@ -1405,6 +1463,8 @@ func _build(key: Vector3i) -> void:
 			vertices[dst] = vertices[src] - Vector3(0.0, skirt, 0.0)
 			normals[dst] = normals[src]
 			colours[dst] = colours[src]
+			if s.lava:
+				glow[dst] = glow[src]
 
 	# Edge stitching, so no crack or skirt wall shows beside a coarser cell: how far each edge
 	# point has to move to lie on the edge of a neighbour 1 to 4 levels coarser (CUSTOM0), and
@@ -1446,6 +1506,8 @@ func _build(key: Vector3i) -> void:
 				edge_shift[v * 4 + 2] = shifts.z
 				edge_shift[v * 4 + 3] = shifts.w
 				edge_id[v] = Vector2(float(e + 1), 0.0)
+	for v in glow.size(): # (None unless this is a lava world.)
+		edge_id[v].y = glow[v]
 
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
@@ -1471,7 +1533,7 @@ func _build(key: Vector3i) -> void:
 	# Pool water: a flat disc for each pool whose middle is in this cell.
 	var water: ArrayMesh = null
 	var water_vertices := 0
-	if pool_water and size <= pool_cell_size and not s.is_frozen():
+	if pool_water and size <= pool_cell_size and not s.is_filled():
 		var found := s.pools_in(ox, oz, size)
 		if not found.is_empty():
 			var wv := PackedVector3Array()
@@ -1739,13 +1801,35 @@ func _make_materials() -> void:
 	bumps.bump_strength = 6.0
 	if terrain_material == null:
 		terrain_material = ShaderMaterial.new()
-		terrain_material.shader = load(_SHADERS + ("terrain_snow.gdshader" if settings.snowy else "terrain.gdshader"))
+		terrain_material.shader = load(_SHADERS + ("terrain_lava.gdshader" if settings.lava else "terrain_snow.gdshader" if settings.is_snowy() else "terrain.gdshader"))
 	terrain_material.set_shader_parameter("detail_noise", grey)
 	terrain_material.set_shader_parameter("detail_normal", bumps)
-	if settings.snowy:
+	if settings.is_snowy():
 		terrain_material.set_shader_parameter("snow_roughness", settings.snow_roughness)
 		terrain_material.set_shader_parameter("snow_specular", settings.snow_shine)
 		terrain_material.set_shader_parameter("ice_roughness", settings.ice_roughness)
+	if settings.lava:
+		# Cracked plates: each spot's value is how far it is from the nearest crack.
+		var plates := NoiseTexture2D.new()
+		plates.width = 512
+		plates.height = 512
+		plates.seamless = true
+		plates.generate_mipmaps = true
+		var plate_noise := FastNoiseLite.new()
+		plate_noise.noise_type = FastNoiseLite.TYPE_CELLULAR
+		plate_noise.cellular_return_type = FastNoiseLite.RETURN_DISTANCE2_SUB
+		plate_noise.frequency = 0.022
+		plate_noise.fractal_type = FastNoiseLite.FRACTAL_NONE
+		plate_noise.domain_warp_enabled = true
+		plate_noise.domain_warp_amplitude = 14.0
+		plate_noise.domain_warp_frequency = 0.02
+		plates.noise = plate_noise
+		terrain_material.set_shader_parameter("plates", plates)
+		terrain_material.set_shader_parameter("lava_glow", settings.lava_glow)
+		terrain_material.set_shader_parameter("crack_glow", settings.lava_crack_glow)
+		terrain_material.set_shader_parameter("heat_reach", settings.lava_heat_reach)
+		terrain_material.set_shader_parameter("flow_speed", settings.lava_flow_speed)
+		terrain_material.set_shader_parameter("average_slope", maxf(settings.get_slope(), 0.02))
 	if pool_water and water_material == null:
 		water_material = ShaderMaterial.new()
 		water_material.shader = load(_SHADERS + "water.gdshader")
@@ -1753,7 +1837,7 @@ func _make_materials() -> void:
 		water_material.set_shader_parameter("clear_depth", 5.0)
 	_tree_card_material = ShaderMaterial.new()
 	_tree_card_material.shader = load(_SHADERS + "tree_billboard.gdshader")
-	if settings.snowy:
+	if settings.is_snowy():
 		# Snow-laden cards (used as they are where no card texture is baked).
 		_tree_card_material.set_shader_parameter("foliage_color", Color(0.32, 0.4, 0.36))
 		_tree_card_material.set_shader_parameter("foliage_top_color", Color(0.86, 0.9, 0.94))
@@ -1793,7 +1877,9 @@ func _setup_tree_fades() -> void:
 	elif tree_draw == TreeDraw.CARDS_ONLY:
 		_tree_fade.model_start = -2.0
 		_tree_fade.model_end = -1.0
-	var floor_colour := snow_forest_floor_color if settings.snowy else forest_floor_color
+	var floor_colour := snow_forest_floor_color if settings.is_snowy() else forest_floor_color
+	if settings.lava:
+		floor_colour = Color(0.13, 0.12, 0.115) # Ash.
 	if floor_colour.a <= 0.0:
 		floor_colour = _tree_ground.get("floor", Color(0.18, 0.23, 0.11))
 	for m in _fade_materials():
@@ -1806,7 +1892,7 @@ func _setup_tree_fades() -> void:
 		m.set_shader_parameter("grow_rate", tree_grow_rate)
 	# Far forest painted on grass matches the trees too, unless the material has its own colour.
 	# (Snowy trees keep the snow shader's own canopy colour.)
-	if not settings.snowy and _tree_ground.has("canopy") and terrain_material.get_shader_parameter("forest_color") == null:
+	if not settings.is_snowy() and not settings.lava and _tree_ground.has("canopy") and terrain_material.get_shader_parameter("forest_color") == null:
 		terrain_material.set_shader_parameter("forest_color", _tree_ground.canopy)
 	print("[DownhillTerrain] tree fades: all trees within %.0f m, models to cards %.0f-%.0f m, gone by %.0f m (detail boost %d)" % [
 		_tree_fade.density, _tree_fade.model_start, _tree_fade.model_end, _tree_fade.far_end, tree_detail_boost])
@@ -1832,7 +1918,7 @@ func _prepare_tree_model(source: Mesh) -> ArrayMesh:
 		mesh.surface_set_material(i, material)
 		if not _tree_materials.has(material):
 			_tree_materials.append(material)
-	print("[DownhillTerrain] tree model: %d surface(s), %s" % [mesh.get_surface_count(), ("built-in " + TreePreset.keys()[tree_preset].to_lower().replace("_", " ") + (" (snowy)" if settings.snowy else "")) if tree_mesh == null else "your tree_mesh"])
+	print("[DownhillTerrain] tree model: %d surface(s), %s" % [mesh.get_surface_count(), ("built-in " + TreePreset.keys()[tree_preset].to_lower().replace("_", " ") + (" (charred)" if settings.lava else " (snowy)" if settings.is_snowy() else "")) if tree_mesh == null else "your tree_mesh"])
 	return mesh
 
 

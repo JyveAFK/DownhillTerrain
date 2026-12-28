@@ -1,0 +1,44 @@
+[gd_scene load_steps=6 format=3]
+
+[ext_resource type="PackedScene" path="res://demo/demo.tscn" id="1_demo"]
+[ext_resource type="Resource" path="res://demo/lava_settings.tres" id="2_set"]
+[ext_resource type="Script" path="res://demo/lava_rider.gd" id="3_ride"]
+[ext_resource type="Script" path="res://addons/downhill_terrain/downhill_terrain_lava_rider.gd" id="4_fx"]
+[ext_resource type="Script" path="res://addons/downhill_terrain/downhill_terrain_lava_blobs.gd" id="5_blob"]
+
+[node name="LavaDemo" instance=ExtResource("1_demo")]
+
+[node name="DownhillTerrain" parent="." index="0"]
+settings = ExtResource("2_set")
+
+[node name="Sun" parent="." index="1"]
+light_color = Color(0.93, 0.89, 0.85, 1)
+light_energy = 0.7
+
+[node name="Atmosphere" parent="." index="4" node_paths=PackedStringArray("sun")]
+sun = NodePath("../Sun")
+
+[node name="Rider" type="Node3D" parent="." index="7" node_paths=PackedStringArray("terrain", "camera", "sun", "effects")]
+script = ExtResource("3_ride")
+terrain = NodePath("../DownhillTerrain")
+camera = NodePath("../FlyCamera")
+sun = NodePath("../Sun")
+effects = NodePath("../LavaRiderEffects")
+
+[node name="LavaRiderEffects" type="Node3D" parent="." index="8" node_paths=PackedStringArray("terrain", "rider")]
+script = ExtResource("4_fx")
+terrain = NodePath("../DownhillTerrain")
+rider = NodePath("../Rider")
+
+[node name="LavaBlobs" type="Node3D" parent="." index="9" node_paths=PackedStringArray("terrain")]
+script = ExtResource("5_blob")
+terrain = NodePath("../DownhillTerrain")
+
+[node name="LavaHelp" type="Label" parent="HUD" index="1"]
+anchor_top = 1.0
+anchor_bottom = 1.0
+offset_left = 12.0
+offset_top = -34.0
+theme_override_colors/font_outline_color = Color(0, 0, 0, 1)
+theme_override_constants/outline_size = 4
+text = "G: ride the lava or fly   A/D: turn (dig in for spray)   W: tuck   S: brake   Space: jump   N: day or night"

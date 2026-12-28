@@ -115,6 +115,38 @@ extends Resource
 @export_range(0.0, 1.0) var snow_shine: float = 0.22
 @export_range(0.0, 1.0) var ice_roughness: float = 0.22
 
+@export_group("Lava")
+## The volcanic look: black basalt and ash instead of grass, glowing cracks, charred trees, pools
+## and crevices full of lava, and lava rivers running down the slope. The lava is solid ground
+## with a flat surface, so a game can ride over it (lava_amount says where) and decide for itself
+## what happens to anything that stops. One look per world: with this on, snowy is ignored.
+@export var lava: bool = false
+## Lava rivers: one lane per lava_river_spacing metres across the slope, each holding two channels
+## that split apart and join again. They always run downhill, cutting through anything in the way
+## and pouring over the ledges. Left out when there is a course.
+@export var lava_rivers: bool = true
+@export var lava_river_spacing: float = 480.0
+## Share of the lanes that hold a river (1 = all). For an inferno: 1, with a smaller spacing.
+@export_range(0.0, 1.0) var lava_river_chance: float = 0.85
+## Width of a channel (metres); it varies by about a third either way.
+@export var lava_river_width: float = 20.0
+## How far a channel swings from side to side (metres), and over how far down the slope.
+@export var lava_river_swing: float = 62.0
+@export var lava_river_bend_length: float = 150.0
+## The least a river falls, as a share of the slope. Higher = it cuts deeper through rises.
+@export_range(0.05, 0.9) var lava_river_min_fall: float = 0.35
+## Steepness of the banks where a river cuts into the ground (metres up per metre across).
+@export_range(0.2, 2.0) var lava_bank_slope: float = 0.75
+## How much of the usual forest is left, as charred trunks.
+@export_range(0.0, 1.0) var lava_tree_amount: float = 0.22
+## Glow: how bright the lava is, how bright the cracks in the ground are, and how far from a
+## river the ground is hot enough to crack and glow (metres).
+@export_range(0.0, 8.0) var lava_glow: float = 2.6
+@export_range(0.0, 8.0) var lava_crack_glow: float = 1.6
+@export var lava_heat_reach: float = 55.0
+## Speed of the flow (metres a second) on the average slope; faster where it is steeper.
+@export var lava_flow_speed: float = 5.0
+
 @export_group("Trails")
 ## Trails through the forest: corridors with no trees that wind down the slope, so there is
 ## always a way through the woods. Each lane (one per trail_spacing across the slope) holds
@@ -290,6 +322,9 @@ var _course_ramps: Array[Vector4] = [] # (x, z, dir x, dir z) of each course ram
 var _course_ramp_grid := {} # Vector2i (64 m squares) -> PackedInt32Array of course ramps
 const _FEATURE_GRID := 64.0
 var _pool_mutex := Mutex.new()
+var _lava_ground_cache := {} # Vector2i(lane, chunk) -> PackedFloat32Array: lowest ground across the lane's channels
+var _lava_bed_cache := {} # Vector2i(lane, chunk) -> PackedFloat32Array: the lava's level at each step
+var _lava_mutex := Mutex.new()
 var _private := false # True in a thread_copy(): one thread's own, so it can use the caches below.
 var _lane_cache := {} # Trail lane -> PackedFloat64Array [phase a, phase b, length a, length b]
 var _lift_near_cache := {} # Vector2i -> PackedVector2Array: ends of the lifts in the 3 x 3 squares round it
@@ -335,6 +370,8 @@ func prepare() -> void:
 	_pool_cache.clear()
 	_lift_cache.clear()
 	_feature_cache.clear()
+	_lava_ground_cache.clear()
+	_lava_bed_cache.clear()
 	_make_course()
 	_cells.clear()
 	for o in overrides:
@@ -500,6 +537,8 @@ func height(x: float, z: float) -> float:
 	h += features(x, z).x
 	if groom > 0.0:
 		return h # nor on the piste
+	if lava and lava_rivers:
+		h = _cut_river(h, x, z, u)
 	if pools and pool_chance > 0.0:
 		var n := (floori(x / pool_spacing) * 374761393 + floori(z / pool_spacing) * 668265263 + 501 * 1442695041) & 0xFFFFFFFF
 		n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
@@ -509,8 +548,8 @@ func height(x: float, z: float) -> float:
 		var p := _pool_at(x, z)
 		if not p.is_empty():
 			h = _cut_pool(h, x, z, p)
-			if is_frozen():
-				h = maxf(h, p.level) # Frozen: the bowl is filled with ice, flat at the water level.
+			if is_filled():
+				h = maxf(h, p.level) # Frozen (or lava): the bowl is filled, flat at the water level.
 	return h
 
 
@@ -557,9 +596,19 @@ func on_trail(x: float, z: float) -> bool:
 	return trails and trail_distance(x, z) < trail_width * 0.5
 
 
+## True for the snowy look (a lava world is never snowy, whatever snowy says).
+func is_snowy() -> bool:
+	return snowy and not lava
+
+
 ## True when pools are frozen over (snowy, with freeze_pools on).
 func is_frozen() -> bool:
-	return snowy and freeze_pools and pools and pool_chance > 0.0
+	return is_snowy() and freeze_pools and pools and pool_chance > 0.0
+
+
+## True when the pools are solid, flat ground (ice or lava) instead of open water.
+func is_filled() -> bool:
+	return is_frozen() or (lava and pools and pool_chance > 0.0)
 
 
 ## 0 to 1: how much of the ground here is ice (frozen pools; 0 when not frozen). Eases from 1
@@ -567,6 +616,11 @@ func is_frozen() -> bool:
 func ice_amount(x: float, z: float) -> float:
 	if not is_frozen():
 		return 0.0
+	return _pool_fill(x, z)
+
+
+## 0 to 1: how much of the filled surface of a pool is here (ice or lava).
+func _pool_fill(x: float, z: float) -> float:
 	var p := _pool_at(x, z)
 	if p.is_empty():
 		return 0.0
@@ -735,7 +789,8 @@ func _pool_info(gx: int, gz: int) -> Dictionary:
 		high = maxf(high, h)
 	var middle := _ground(c.x, c.y, along(c.x, c.y))
 	var info := {}
-	if high - low <= pool_max_tilt and middle > low - pool_depth * 2.5:
+	# (No pool where a lava river runs: the river is the pool there.)
+	if river_distance(c.x, c.y) > c.z * 1.8 + 30.0 and high - low <= pool_max_tilt and middle > low - pool_depth * 2.5:
 		# The shore wobbles (two slow waves round the edge) and always stays inside radius, so
 		# the flat water disc ends under the bank, never in the open.
 		info = {"x": c.x, "z": c.y, "radius": c.z, "level": low - 0.35,
@@ -766,6 +821,265 @@ func _cut_pool(h: float, x: float, z: float, p: Dictionary) -> float:
 	t = t * t * (3.0 - 2.0 * t)
 	var beach := level - 0.25 + (d - shore) * 0.15
 	return minf(h, lerpf(beach, h, t))
+
+
+# ---------------------------------------------------------------- lava
+#
+# Rivers are laid out by plain sines and hashes (no noise), so terrain_lava.gdshader can work out
+# the same channels for every pixel: a river is narrower than a far cell's grid squares, and would
+# break into dashes if the cells had to carry it. Change river_layout() and the shader together;
+# tools/lava_match.gd compares them.
+#
+# The lava's level in a lane is one number for each distance down the slope: the lowest ground
+# across the lane's channels, or, where the land rises again, the level uphill less a steady fall.
+# So a river never runs uphill, two channels meet at the same level, and a drop in the land is a
+# drop in the river. It is found by looking a set distance uphill, so any cell gets the same answer.
+
+const _LAVA_STEP := 12.0 # Metres down the slope between levels.
+const _LAVA_CHUNK := 64 # Levels worked out at a time.
+const _LAVA_BACK := 3 # Chunks uphill that are looked at (2.3 km: longer than any rise).
+
+
+## True where this world has lava rivers.
+func has_rivers() -> bool:
+	return lava and lava_rivers and lava_river_chance > 0.0 and lava_river_spacing > 0.0 and not course
+
+
+## Metres across the slope (the rivers' other coordinate; along() is the first).
+func _across(x: float, z: float) -> float:
+	return x * -_dir.y + z * _dir.x
+
+
+## One lane's hash values, 0 to 1: [has a river, middle, four phases, width phase].
+func _river_lane(k: int) -> PackedFloat64Array:
+	var key := Vector2i(k, 1) # (The trails' lanes are kept in the same cache, under k alone.)
+	if _private and _lane_cache.has(key):
+		return _lane_cache[key]
+	var out := PackedFloat64Array()
+	for i in 7:
+		out.append(_hash01(k, seed, 1601 + i))
+	if _private:
+		_lane_cache[key] = out
+	return out
+
+
+## The lane's two channels at a distance down the slope: [middle a, middle b, slope a, slope b,
+## half width], across the slope from the lane's edge.
+func river_layout(k: int, u: float) -> PackedFloat64Array:
+	var r := _river_lane(k)
+	var k1 := 1.0 / lava_river_bend_length
+	var k2 := k1 * 1.618
+	var middle := lava_river_spacing * (0.42 + 0.16 * r[1])
+	var a1 := u * k1 + TAU * r[2]
+	var a2 := u * k2 + TAU * r[3]
+	var b1 := u * k1 * 0.83 + TAU * r[4]
+	var b2 := u * k2 * 0.77 + TAU * r[5]
+	var s := lava_river_swing
+	return PackedFloat64Array([
+		middle + s * (0.7 * sin(a1) + 0.3 * sin(a2)), middle + s * (0.7 * sin(b1) + 0.3 * sin(b2)),
+		s * k1 * (0.7 * cos(a1) + 0.3 * 1.618 * cos(a2)), s * k1 * (0.7 * 0.83 * cos(b1) + 0.3 * 1.618 * 0.77 * cos(b2)),
+		lava_river_width * 0.5 * (1.0 + 0.33 * sin(u * k1 * 0.41 + TAU * r[6]))])
+
+
+## Metres from a world position to the edge of the nearest lava river (negative = on it; INF with
+## none in this lane). Safe on any thread after prepare().
+func river_distance(x: float, z: float) -> float:
+	if not has_rivers():
+		return INF
+	var v := _across(x, z) / lava_river_spacing
+	var k := floori(v)
+	if _river_lane(k)[0] >= lava_river_chance:
+		return INF
+	return _river_edge(river_layout(k, along(x, z)), (v - floorf(v)) * lava_river_spacing)
+
+
+static func _river_edge(c: PackedFloat64Array, v: float) -> float:
+	return minf(absf(v - c[0]) / sqrt(1.0 + c[2] * c[2]), absf(v - c[1]) / sqrt(1.0 + c[3] * c[3])) - c[4]
+
+
+## 0 to 1: how much of the ground here is molten lava to ride on (rivers and pools; the glow at the
+## bottom of a crevice doesn't count). Safe on any thread after prepare().
+func lava_amount(x: float, z: float) -> float:
+	if not lava:
+		return 0.0
+	return maxf(1.0 - smoothstep(-0.6, 0.6, river_distance(x, z)), _lava_pool(x, z))
+
+
+func _lava_pool(x: float, z: float) -> float:
+	return _pool_fill(x, z) if lava and pools and pool_chance > 0.0 else 0.0
+
+
+## 0 to 1: how hot the ground is: 1 on lava, fading to 0 lava_heat_reach metres from a river.
+func lava_heat(x: float, z: float) -> float:
+	if not lava:
+		return 0.0
+	var near := clampf(1.0 - maxf(river_distance(x, z), 0.0) / maxf(lava_heat_reach, 1.0), 0.0, 1.0)
+	return maxf(near * near, maxf(_lava_pool(x, z), crevice_amount(x, z)))
+
+
+## Which way a river flows here, as a unit Vector2(x, z) along its nearest channel (the downhill
+## direction where there is none).
+func lava_flow(x: float, z: float) -> Vector2:
+	var down := downhill_direction(x, z)
+	if not has_rivers():
+		return down
+	var v := _across(x, z) / lava_river_spacing
+	var k := floori(v)
+	if _river_lane(k)[0] >= lava_river_chance:
+		return down
+	var c := river_layout(k, along(x, z))
+	var w := (v - floorf(v)) * lava_river_spacing
+	var turn := c[2] if absf(w - c[0]) < absf(w - c[1]) else c[3]
+	return (_dir + Vector2(-_dir.y, _dir.x) * turn).normalized()
+
+
+## The nearest point in the middle of a channel, `ahead` metres further down the slope than a world
+## position, as Vector2(x, z), or Vector2.INF where this lane and its neighbours have no river.
+## `second` picks the lane's other channel.
+func river_point(x: float, z: float, ahead: float, second := false) -> Vector2:
+	if not has_rivers():
+		return Vector2.INF
+	var u := along(x, z) + ahead
+	var v := _across(x, z)
+	var home := floori(v / lava_river_spacing)
+	var best := INF
+	var out := Vector2.INF
+	for k in range(home - 1, home + 2):
+		if _river_lane(k)[0] >= lava_river_chance:
+			continue
+		var w := float(k) * lava_river_spacing + river_layout(k, u)[1 if second else 0]
+		if absf(w - v) < best:
+			best = absf(w - v)
+			out = _from_slope(u, w)
+	return out
+
+
+## The world position a distance down the slope (u) and across it (v): along() turned round.
+func _from_slope(u: float, v: float) -> Vector2:
+	var side := Vector2(-_dir.y, _dir.x) * v
+	var t := u
+	for i in 8 if not _waves.is_empty() else 0:
+		var p := _dir * t + side
+		t += u - along(p.x, p.y)
+	return _dir * t + side
+
+
+## Lowest ground across a lane's channels, for each step of one chunk.
+func _river_ground(k: int, chunk: int) -> PackedFloat32Array:
+	var key := Vector2i(k, chunk)
+	_lava_mutex.lock()
+	var cached = _lava_ground_cache.get(key)
+	_lava_mutex.unlock()
+	if cached != null:
+		return cached
+	var out := PackedFloat32Array()
+	out.resize(_LAVA_CHUNK)
+	for i in _LAVA_CHUNK:
+		var u := float(chunk * _LAVA_CHUNK + i) * _LAVA_STEP
+		var c := river_layout(k, u)
+		var low := INF
+		for channel in 2:
+			var p := _from_slope(u, float(k) * lava_river_spacing + c[channel])
+			low = minf(low, _ground(p.x, p.y, u))
+		out[i] = low + _slope * u # Kept as height above the slope, so it stays precise.
+	_lava_mutex.lock()
+	if _lava_ground_cache.size() > 4000:
+		_lava_ground_cache.clear()
+	_lava_ground_cache[key] = out
+	_lava_mutex.unlock()
+	return out
+
+
+## The lava's level (above the smooth slope) for each step of one chunk of a lane, and two more
+## steps at each end so the curve through them needs only this chunk.
+func _river_bed(k: int, chunk: int) -> PackedFloat32Array:
+	var key := Vector2i(k, chunk)
+	_lava_mutex.lock()
+	var cached = _lava_bed_cache.get(key)
+	_lava_mutex.unlock()
+	if cached != null:
+		return cached
+	var ground := PackedFloat32Array()
+	for c in range(chunk - _LAVA_BACK, chunk + 2):
+		ground.append_array(_river_ground(k, c))
+	# For every step: the lowest of (ground uphill, less the least fall from there), looking the same
+	# distance uphill from every step. "Above the slope", falling less than the slope is climbing.
+	var climb := _slope * (1.0 - lava_river_min_fall) * _LAVA_STEP
+	var reach := (_LAVA_BACK - 1) * _LAVA_CHUNK
+	var out := PackedFloat32Array()
+	out.resize(_LAVA_CHUNK + 4)
+	var queue := PackedInt32Array() # Steps that could still be the lowest, lowest first.
+	var head := 0
+	var first := _LAVA_BACK * _LAVA_CHUNK - 2
+	for i in range(first - reach, first + _LAVA_CHUNK + 4):
+		var value := ground[i] - climb * float(i)
+		while queue.size() > head and ground[queue[queue.size() - 1]] - climb * float(queue[queue.size() - 1]) >= value:
+			queue.resize(queue.size() - 1)
+		queue.append(i)
+		while queue[head] < i - reach:
+			head += 1
+		if i >= first:
+			out[i - first] = ground[queue[head]] + climb * float(i - queue[head]) - 1.2
+	_lava_mutex.lock()
+	if _lava_bed_cache.size() > 4000:
+		_lava_bed_cache.clear()
+	_lava_bed_cache[key] = out
+	_lava_mutex.unlock()
+	return out
+
+
+## The lava's level in a lane at a distance down the slope (a smooth curve that never overshoots).
+func _river_level(k: int, u: float) -> float:
+	var at := u / _LAVA_STEP
+	var i := roundi(at)
+	var chunk := floori(float(i) / float(_LAVA_CHUNK))
+	var bed := _river_bed(k, chunk)
+	var j := i - chunk * _LAVA_CHUNK + 2
+	var t := at - float(i)
+	return 0.5 * (0.5 - t) * (0.5 - t) * bed[j - 1] + (0.75 - t * t) * bed[j] + 0.5 * (0.5 + t) * (0.5 + t) * bed[j + 1] - _slope * u
+
+
+## The ground with a lava river laid in it: flat across the channel, then banks that rise or fall to
+## meet the land, with a low levee of cooled lava along the edge.
+func _cut_river(h: float, x: float, z: float, u: float) -> float:
+	if not has_rivers():
+		return h
+	var v := _across(x, z) / lava_river_spacing
+	var k := floori(v)
+	if _river_lane(k)[0] >= lava_river_chance:
+		return h
+	var f := v - floorf(v)
+	var keep := smoothstep(0.02, 0.14, minf(f, 1.0 - f)) # Back to the land by the lane's edge.
+	if keep <= 0.0:
+		return h
+	var d := maxf(_river_edge(river_layout(k, u), f * lava_river_spacing), 0.0)
+	var level := _river_level(k, u)
+	var bank := d * d / (d + 4.0) * lava_bank_slope # Eased at the foot.
+	var levee := 1.3 * smoothstep(0.0, 3.5, d) * (1.0 - smoothstep(4.0, 16.0, d))
+	return lerpf(h, clampf(h, level - bank, level + bank) + levee, keep)
+
+
+## The numbers terrain_lava.gdshader needs to work out the same rivers from scene positions, with
+## the floating origin folded in here, where numbers are precise enough.
+func river_shader_values(origin_x: float, origin_z: float) -> Dictionary:
+	var waves: Array[Vector4] = []
+	for i in _WANDER_WAVES:
+		if i < _waves.size():
+			var w := _waves[i]
+			waves.append(Vector4(w.x, w.y, fposmod(w.x * origin_x + w.y * origin_z + w.z, TAU), w.w))
+		else:
+			waves.append(Vector4.ZERO)
+	var u := origin_x * _dir.x + origin_z * _dir.y
+	var v := _across(origin_x, origin_z) / lava_river_spacing
+	var k1 := 1.0 / lava_river_bend_length
+	var phases := PackedFloat32Array()
+	for rate: float in [1.0, 1.618, 0.83, 1.618 * 0.77, 0.41]:
+		phases.append(fposmod(u * k1 * rate, TAU))
+	return {
+		"river_on": has_rivers(), "river_dir": _dir, "river_waves": waves, "river_spacing": lava_river_spacing,
+		"river_lane": floori(v), "river_lane_start": (v - floorf(v)) * lava_river_spacing, "river_seed": seed,
+		"river_chance": lava_river_chance, "river_width": lava_river_width, "river_swing": lava_river_swing,
+		"river_bend": k1, "river_phases": phases}
 
 
 # ---------------------------------------------------------------- the course
@@ -898,7 +1212,8 @@ func lift_clear(x: float, z: float) -> bool:
 ## True where trees are kept off: trails, the course (piste, run-out, its lifts) and the cuts
 ## under the lifts across the mountain.
 func keep_clear(x: float, z: float) -> bool:
-	return on_trail(x, z) or (course and course_clear(x, z)) or lift_clear(x, z) or feature_clear(x, z)
+	return on_trail(x, z) or (course and course_clear(x, z)) or lift_clear(x, z) or feature_clear(x, z) \
+			or (lava and (river_distance(x, z) < 5.0 or _lava_pool(x, z) > 0.0))
 
 
 ## The lift across the mountain in one square of the Lifts grid: [bottom, top] (world x, z),
@@ -1230,6 +1545,8 @@ func _crevice_shape(x: float, z: float, c: Vector4, grow: float) -> Vector2:
 func _spot_ok(centre: Vector2, radius: float, _crevice: bool) -> bool:
 	if centre.length() < 120.0 + radius:
 		return false # the free-ride start
+	if river_distance(centre.x, centre.y) < radius + 12.0:
+		return false
 	if _course_live:
 		if course_distance(centre.x, centre.y) < course_width * 0.5 + maxf(course_tree_margin, 0.0) + radius:
 			return false

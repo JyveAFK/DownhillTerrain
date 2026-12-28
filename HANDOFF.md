@@ -361,6 +361,28 @@ the tree. Far-off cards don't use that colour, so they were right.
   and right after in Compatibility; the snowy Forward+ picture is the same pixel for pixel; `cell_hash`
   and `tree_subset_test` give the same results. Not checked: a real GPU, a web export.
 
+## Lava (28 Dec)
+
+A third look beside grass and snow (`lava`). What it does and its settings are in the README.
+
+- **Rivers from plain sines and hashes, not noise,** so the shader can work out the same channels for
+  every pixel. A far cell's grid is coarser than a river, which would break into dashes otherwise. The
+  floating origin is folded in on the CPU (`river_shader_values()`), so it stays exact far from the start.
+- **The level** of a lane is the lowest of the ground uphill (2.3 km back or less) minus a small steady
+  fall. It never climbs, both channels share it so they can join, and any cell gets the same answer. The
+  price is deep cuts through rises: 182 m at the worst in the check.
+- **Lava is ground:** pools use the frozen-pool route (`is_filled()`). Vertex alpha holds the pools and
+  UV.y the crevice glow, on lava worlds only.
+- **The rider's light** sits below and a little towards the camera. Straight below, it left the side you
+  see dark.
+- **Clouds are off** on a lava world: the owner found them wrong for it. If they come back: undersides lit
+  red by the lava at night, and not visible by day.
+- Particles in flight restart on an origin shift, so spray and embers blink once then.
+- `cell_hash` for grass, snow and course is the same before and after. Rivers add about 2.2 us to each
+  `height()` (2.8 to 5.0); lava cells took about as long to build as snow ones.
+- Checked on 4.8 in software rendering, Forward+ and Compatibility, and headless on 4.5.1. Shader and
+  recipe agree on every pixel, 900 km down and with wander too. Not checked: a real GPU, a web export.
+
 ## Known, not done
 
 - The MSAA depth problem was seen on lavapipe. On a real GPU it may or may not happen; run

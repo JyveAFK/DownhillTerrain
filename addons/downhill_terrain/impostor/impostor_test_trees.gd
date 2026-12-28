@@ -7,7 +7,9 @@ extends RefCounted
 const PRESETS: Array[String] = ["Conifer", "Palm", "Broadleaf", "Tall pine"]
 
 
-static func preset(index: int, snowy := false) -> Mesh:
+static func preset(index: int, snowy := false, charred := false) -> Mesh:
+	if charred:
+		return burnt_tree()
 	match index:
 		1:
 			return snow_dress(palm()) if snowy else palm()
@@ -16,6 +18,40 @@ static func preset(index: int, snowy := false) -> Mesh:
 		3:
 			return snow_dress(tall_pine()) if snowy else tall_pine()
 	return DownhillTerrain._make_tree_model(snowy)
+
+
+## A burnt-out tree for lava worlds: a bare, crooked black trunk and a few broken branches.
+static func burnt_tree() -> Mesh:
+	var objSurface: SurfaceTool = SurfaceTool.new()
+	objSurface.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var vc3TrunkArray: PackedVector3Array = [Vector3.ZERO, Vector3(0.02, 0.3, 0.01), Vector3(-0.015, 0.62, 0.03), Vector3(0.02, 1.0, 0.0)]
+	var fltWidthArray: PackedFloat32Array = [0.042, 0.03, 0.02, 0.003]
+	for intPart: int in 3:
+		_limb(objSurface, vc3TrunkArray[intPart], vc3TrunkArray[intPart + 1], fltWidthArray[intPart], fltWidthArray[intPart + 1])
+	for intBranch: int in 7:
+		var fltUp: float = 0.32 + 0.085 * intBranch
+		var fltTurn: float = intBranch * 2.4
+		var intPart: int = 1 if fltUp < 0.62 else 2
+		var vc3From: Vector3 = vc3TrunkArray[intPart].lerp(vc3TrunkArray[intPart + 1], (fltUp - vc3TrunkArray[intPart].y) / (vc3TrunkArray[intPart + 1].y - vc3TrunkArray[intPart].y))
+		var fltLength: float = (0.24 - 0.02 * intBranch) * (0.75 + 0.35 * sin(intBranch * 3.7))
+		var vc3Out: Vector3 = Vector3(cos(fltTurn), 0.45 + 0.3 * sin(intBranch * 1.9), sin(fltTurn))
+		var vc3Elbow: Vector3 = vc3From + vc3Out * fltLength
+		_limb(objSurface, vc3From, vc3Elbow, 0.014, 0.008)
+		_limb(objSurface, vc3Elbow, vc3Elbow + (vc3Out + Vector3(0.3 * sin(fltTurn), 0.7, -0.3 * cos(fltTurn))) * fltLength * 0.6, 0.008, 0.002)
+	objSurface.generate_normals()
+	objSurface.set_material(_material(true))
+	return normalize(objSurface.commit())
+
+
+static func _limb(objSurface: SurfaceTool, vc3From: Vector3, vc3To: Vector3, fltFrom: float, fltTo: float) -> void:
+	var vc3Side: Vector3 = (vc3To - vc3From).cross(Vector3(0.31, 0.2, 0.93)).normalized()
+	objSurface.set_color(Color(0.055, 0.047, 0.043))
+	for intSide: int in 5:
+		var vc3A: Vector3 = vc3Side.rotated((vc3To - vc3From).normalized(), TAU * intSide / 5.0)
+		var vc3B: Vector3 = vc3Side.rotated((vc3To - vc3From).normalized(), TAU * (intSide + 1) / 5.0)
+		for vc3Corner: Vector3 in [vc3From + vc3A * fltFrom, vc3To + vc3A * fltTo, vc3From + vc3B * fltFrom,
+				vc3From + vc3B * fltFrom, vc3To + vc3A * fltTo, vc3To + vc3B * fltTo]:
+			objSurface.add_vertex(vc3Corner)
 
 
 ## Snow lying on a tree: faces that look up turn white (fully when flat, none when steeper

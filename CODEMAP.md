@@ -23,21 +23,27 @@ Where things are, so you can go straight to the right script. What every setting
 | `downhill_terrain_pacer.gd` | Decides how hard to build, from how long frames take (`target_fps`) | The node, once a frame |
 | `downhill_terrain_cell_override.gd` | Puts your own height map in one cell | Listed in the settings |
 | `downhill_terrain_atmosphere.gd` | Slope and origin shifts to the clouds; haze and sky colours | The node, the clouds, a WorldEnvironment |
+| `downhill_terrain_lava_rider.gd` | Embers, spray and glow from below for something riding | The node's lava questions; any rider |
+| `downhill_terrain_lava_blobs.gd` | Blobs thrown from the rivers, their splashes, embers in the air | The node's lava questions |
+| `downhill_terrain_lava_effects.gd` | Makes the particles those two share | `shaders/lava_spark.gdshader` |
 | `clouds/downhill_cloud_renderer.gd` | Draws the clouds; cloud questions from code | The cloud data and `clouds/shaders/` |
 | `clouds/downhill_cloud_data.gd` | The baked cloud volume and its settings | `clouds/baked/cloud_data.res` |
 | `clouds/downhill_cloud_baker.gd` | Bakes the cloud data | `tools/bake_clouds.gd`, the renderer |
 | `impostor/impostor_test_trees.gd` | The built-in trees and their snow (the snowy conifer is in the node) | The node's Tree Preset |
 | `impostor/tree_impostor_baker.gd`, `impostor/tree_impostor.gd` | Bakes far-off trees into cards; holds the result | The node, at start-up |
 
-Shaders, in `shaders/`: `terrain.gdshader` (grass), `terrain_snow.gdshader` (snow), `rock.gdshader`,
+Shaders, in `shaders/`: `terrain.gdshader` (grass), `terrain_snow.gdshader` (snow), `terrain_lava.gdshader`
+(lava, with `lava_river.gdshaderinc`), `lava_blob.gdshader`, `lava_spark.gdshader`, `rock.gdshader`,
 `water.gdshader`, and the trees: `tree.gdshader` (close), `tree_impostor.gdshader` and
 `tree_billboard.gdshader` (far), sharing `tree_fade.gdshaderinc` and `tree_fresh.gdshaderinc`.
-`edge_stitch.gdshaderinc` closes the cracks between cells of different detail, for both ground shaders.
+`edge_stitch.gdshaderinc` closes the cracks between cells of different detail, for all three ground shaders.
 
 ## Demo and tools
 
 - `demo/`: `demo.tscn` and `terrain_settings.tres`, both written by `tools/build_demo.gd`;
   `fly_camera.gd` (flying, autopilot, boulders); `hud.gd` (read-out). Many tools load these settings.
+- `demo/lava_demo.tscn` (built on `demo.tscn`, edited by hand), `lava_settings.tres` and
+  `lava_rider.gd` (a simple board to ride, not part of the addon).
 - `tools/`: checks, maps, screenshots and the cloud bake. The README's Tools section lists them all.
 
 ## Using it in another project
@@ -65,6 +71,9 @@ Shaders, in `shaders/`: `terrain.gdshader` (grass), `terrain_snow.gdshader` (sno
 - **How trees fade:** `tree_fade.gdshaderinc` and `tree_weights()` in the node must match.
 - **Snow, ice or rock look:** `terrain_snow.gdshader`, `rock.gdshader`; their numbers are in the
   settings' Snow group.
+- **Lava rivers:** the lava section of the settings (`river_layout()`, `_river_bed()`, `_cut_river()`).
+  `lava_river.gdshaderinc` does the same sums: change both, then run `tools/lava_match.gd` and
+  `tools/lava_check.gd`. The look is `terrain_lava.gdshader`; the sky is in the atmosphere.
 - **Race course and lifts:** the Course and Lifts groups and `_make_course()` in the settings. Check
   with `tools/course_map.gd`.
 - **Holes, flicker or loading order:** `_select()`, `_sort_queue()` and `_resolve()` in the node. Check
