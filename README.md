@@ -83,6 +83,42 @@ Tick `snowy` in the settings' Snow group for a snowy mountain instead of grass:
 The snow look is `shaders/terrain_snow.gdshader` (picked when no `terrain_material` is set);
 the grass look is unchanged. Try it with `tools/screenshot.gd -- --snow`.
 
+## Lava (`lava`)
+
+Tick `lava` in the settings' Lava group for a volcanic world instead of grass or snow (one look per
+world; `snowy` is ignored). Run `demo/lava_demo.tscn` to see it. Its extra keys: **G** = ride the lava
+or go back to flying, **A/D** = turn (dig in for spray), **W** = tuck, **S** = brake, **Space** = jump,
+**N** = day or night.
+
+- **Ground:** black basalt and grey ash, with cracks that glow near lava and on odd hot patches.
+- **Rivers** (`lava_rivers`): one lane every `lava_river_spacing` (480 m) across the slope, holding two
+  channels that split and join. They never run uphill: they cut through rises and pour over ledges.
+  About 7% of the ground is lava. For an inferno, set `lava_river_chance` to 1, a smaller spacing and
+  a larger `lava_river_width`. There are no rivers in a world with a `course`.
+- **Pools and crevices:** pools fill with lava, level and solid; crevices glow from the bottom.
+- **Lava is solid:** things ride on top of it. What it does to something that stops is up to the game.
+- **Trees:** thin, burnt trunks (`lava_tree_amount`), none on the lava. Your own `tree_mesh` still works.
+- **Air** (on `DownhillTerrainAtmosphere`, Lava group): grey, smoky day; dark night with a glow along the
+  horizon and brighter lava. It follows the sun's height and `light_energy`, turns the clouds off and
+  turns on bloom (`lava_bloom`).
+
+Two nodes add the effects; both only need `terrain` set (the first needs `rider` too):
+
+- **`DownhillTerrainLavaRider`** watches how `rider` moves, so it works with any controller. Embers blast
+  out behind it with speed, molten lava sprays to the outside of hard turns, and a light from below
+  glows on the rider: bright over lava, dim over hot basalt. `extra_spray` adds your own carve or
+  landing. `on_lava`, `heat`, `spray` and `speed` can be read for sound or camera shake.
+- **`DownhillTerrainLavaBlobs`** throws glowing blobs out of the rivers near the camera (or `target`);
+  they arc over and splash down. `blob_landed` says where, `get_blobs_near()` finds ones that could
+  hit you, and `throw_blob()` makes one on cue. It also drifts embers through the air.
+
+Queries (node, scene coordinates): `get_lava(x, z)` (0 to 1, lava to ride on), `get_lava_heat(x, z)`,
+`get_lava_flow(x, z)` (which way it runs) and `get_river_point(x, z, ahead)` (a point on the nearest
+river to steer for).
+
+The look is `shaders/terrain_lava.gdshader`. Nothing in it is a real light: the only two are the ones
+under the rider and on the nearest blob, both small and without shadows.
+
 ## Trails through the forest (`trails`)
 
 Tick `trails` (Trails group, off by default) for tree-free trails that wind down the slope
@@ -289,10 +325,16 @@ To try Compatibility on desktop: `godot --rendering-method gl_compatibility --pa
 - `tools/cloud_step_test.gd`: how level the cloud bases are (level against sheared clouds),
   and how much cloud the step bands would remove.
 - `tools/snow_check.gd`: the snowy option headless: frozen pools are flat ice, the tree query finds trees, and no trees stand on the trails.
+- `tools/lava_check.gd`: lava rivers headless: always downhill, level across, same answer in any order,
+  and what they add to `height()` (`-- --wander=N`).
+- `tools/lava_match.gd`: the rivers the shader draws are the ones `get_lava()` reports (needs a display).
+- `tools/lava_ride_test.gd`: rides the lava demo for a few minutes, headless, and checks the rider, the
+  effects and the blobs (`-- --seconds=N`; about 700 to cross an origin shift).
+- `tools/lava_shots.gd`: pictures of the lava demo by day and night (`-- --only=ride,blobs,near,wide`).
 - `tools/trail_map.gd`: a map of the trees and trails from above (`-- --out=path.png --size=2400`).
 - `tools/tree_subset_test.gd` and `tools/tree_pop_test.gd`: tree consistency and popping.
 - `tools/screenshot.gd`: renders views (`--view=name:x:above:z:pitch:yaw`, `--pool`,
-  `--tilt=N`, `--wander=N`, `--snow`, `--noclouds`, `--sheared`).
+  `--tilt=N`, `--wander=N`, `--snow`, `--lava`, `--night`, `--noclouds`, `--sheared`).
 
 ## Not done yet
 

@@ -1,0 +1,9 @@
+[gd_resource type="Resource" script_class="DownhillTerrainSettings" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://addons/downhill_terrain/downhill_terrain_settings.gd" id="1_lava"]
+
+[resource]
+script = ExtResource("1_lava")
+lava = true
+crevices = true
+rocks = true
