@@ -2124,6 +2124,7 @@ static func _make_tree_model(snowy := false) -> Mesh:
 	return st.commit()
 
 
+## Its faces point outward (clockwise from outside): the far trees are baked without back faces.
 static func _cone(st: SurfaceTool, y0: float, y1: float, r0: float, r1: float, sides: int, colour: Color) -> void:
 	st.set_color(colour)
 	for i in sides:
@@ -2134,12 +2135,12 @@ static func _cone(st: SurfaceTool, y0: float, y1: float, r0: float, r1: float, s
 		var q0 := Vector3(cos(a0) * r1, y1, sin(a0) * r1)
 		var q1 := Vector3(cos(a1) * r1, y1, sin(a1) * r1)
 		st.add_vertex(p0)
-		st.add_vertex(q0)
 		st.add_vertex(p1)
+		st.add_vertex(q0)
 		if r1 > 0.0:
 			st.add_vertex(p1)
-			st.add_vertex(q0)
 			st.add_vertex(q1)
+			st.add_vertex(q0)
 
 
 ## One flat card, 1 unit tall; the shader turns it to the camera and cuts out the tree shape.
