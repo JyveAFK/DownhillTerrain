@@ -395,6 +395,23 @@ A third look beside grass and snow (`lava`). What it does and its settings are i
 - Two clouds that overlap get a narrow slanted band between their two levels.
 - No standin_test or tree_coverage tool was copied over from NoiseTerrain (not needed so far).
 
+## Far trees (29 Dec 2026)
+
+Three impostor fixes from NoisyTerrain (its PRs 41 and 51):
+
+- **No dark rims on small, far trees.** `Image.generate_mipmaps()` averages sRGB values, which darkens every spot where leaves meet gaps.
+  The baker's `_add_mipmaps()` draws the smaller copies with `impostor/impostor_mips.gdshader`, which averages light.
+- **Right light on far trees in Compatibility (web).** Their normals were read as sRGB. `imp_light()` turns each reading into light
+  (`shaders/colour.gdshaderinc`).
+- **Far trees lit from the right side.** In `fragment()` a MultiMesh's `MODEL_MATRIX` leaves out each tree's own turn, so the tree's axes
+  now come from `vertex()`.
+
+Checked on Godot 4.8 with software rendering, Forward+ and Compatibility, against the real tree model. Not checked: a real graphics card,
+a web export.
+
+Seen, not changed: the cones and trunk of the built-in conifer, and the broadleaf's trunk, face inward. Their impostors show the far inside
+of the cones, and are lit a little differently from the model.
+
 ## Ideas raised, not started
 
 - Streams or waterfalls down the ledge drops.

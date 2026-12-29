@@ -30,12 +30,13 @@ Where things are, so you can go straight to the right script. What every setting
 | `clouds/downhill_cloud_data.gd` | The baked cloud volume and its settings | `clouds/baked/cloud_data.res` |
 | `clouds/downhill_cloud_baker.gd` | Bakes the cloud data | `tools/bake_clouds.gd`, the renderer |
 | `impostor/impostor_test_trees.gd` | The built-in trees and their snow (the snowy conifer is in the node) | The node's Tree Preset |
-| `impostor/tree_impostor_baker.gd`, `impostor/tree_impostor.gd` | Bakes far-off trees into cards; holds the result | The node, at start-up |
+| `impostor/tree_impostor_baker.gd`, `impostor/tree_impostor.gd` | Bakes far-off trees into cards (`impostor/impostor_mips.gdshader` makes the smaller copies); holds the result | The node, at start-up |
 
 Shaders, in `shaders/`: `terrain.gdshader` (grass), `terrain_snow.gdshader` (snow), `terrain_lava.gdshader`
 (lava, with `lava_river.gdshaderinc`), `lava_blob.gdshader`, `lava_spark.gdshader`, `rock.gdshader`,
 `water.gdshader`, and the trees: `tree.gdshader` (close), `tree_impostor.gdshader` and
 `tree_billboard.gdshader` (far), sharing `tree_fade.gdshaderinc` and `tree_fresh.gdshaderinc`.
+`colour.gdshaderinc` turns colours into light and back in Compatibility, for the impostors.
 `edge_stitch.gdshaderinc` closes the cracks between cells of different detail, for all three ground shaders.
 
 ## Demo and tools
