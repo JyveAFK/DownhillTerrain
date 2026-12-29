@@ -397,7 +397,7 @@ A third look beside grass and snow (`lava`). What it does and its settings are i
 
 ## Far trees (29 Dec 2026)
 
-Three impostor fixes from NoisyTerrain (its PRs 41 and 51):
+Three impostor fixes from NoisyTerrain (its PRs 41 and 51), and one of this terrain's own:
 
 - **No dark rims on small, far trees.** `Image.generate_mipmaps()` averages sRGB values, which darkens every spot where leaves meet gaps.
   The baker's `_add_mipmaps()` draws the smaller copies with `impostor/impostor_mips.gdshader`, which averages light.
@@ -405,12 +405,11 @@ Three impostor fixes from NoisyTerrain (its PRs 41 and 51):
   (`shaders/colour.gdshaderinc`).
 - **Far trees lit from the right side.** In `fragment()` a MultiMesh's `MODEL_MATRIX` leaves out each tree's own turn, so the tree's axes
   now come from `vertex()`.
+- **Built-in cones face outward.** `DownhillTerrain._cone()` wound its triangles the wrong way. The far conifer and tall pine showed the
+  inside of their cones, and the near ones (and the broadleaf's trunk) were lit as if from the other side.
 
 Checked on Godot 4.8 with software rendering, Forward+ and Compatibility, against the real tree model. Not checked: a real graphics card,
 a web export.
-
-Seen, not changed: the cones and trunk of the built-in conifer, and the broadleaf's trunk, face inward. Their impostors show the far inside
-of the cones, and are lit a little differently from the model.
 
 ## Ideas raised, not started
 
